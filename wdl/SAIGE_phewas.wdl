@@ -949,7 +949,7 @@ task RunStep2_geneset {
                     --groupFile="~{GroupFile}" \
                     --annotation_in_groupTest="non_coding_transcript_exon,start_lost,stop_gained;start_lost,missense,synonymous,frameshift,stop_gained,stop_lost,stop_retained,dloop" \
                     --maxMAF_in_groupTest=0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5 \
-                    --lr_PCutoffforFirth=0.05 \
+                    --pCutoffforFirth=0.05 \
                     --is_output_markerList_in_groupTest=TRUE \
                     --is_output_moreDetails=TRUE
                 rc=$?

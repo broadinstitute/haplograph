@@ -17,12 +17,14 @@ workflow SAIGE_phewas_null {
         Array[File] null_model_rdas_list
         Array[File]? variance_ratio_txts_list
         Array[String] chromosome_list
+        
         # Step 1 does not run here; the null models already encode the covariates
         # and the sample set (including the one-sex restriction a sex-specific
         # phecode needs). covariate_list / categorical_covariate_list /
         # phenotype_file / trait_type / step1_memory are accepted only so an
         # input JSON written for SAIGE_phewas.wdl also validates against this
         # workflow. Changing them here changes nothing — refit in SAIGE_phewas.wdl.
+        
         Array[String] covariate_list  = ["PC1","PC2","PC3","PC4","PC5","PC6","PC7","PC8","PC9","PC10","PC11","PC12","PC13","PC14","PC15","PC16","sex","age","age2","age_sex","age2_sex"]
         Array[String] categorical_covariate_list = ["sex"]
         File phenotype_file
@@ -30,6 +32,7 @@ workflow SAIGE_phewas_null {
         String output_prefix
         String saige_docker
         String vcffield
+        
         Boolean is_overridefilp
         # Firth effect sizes help rare binary traits but can crash SAIGE
         # (Mat::operator index out of bounds / glm separation). Default TRUE
@@ -330,6 +333,7 @@ task RunStep2_geneset {
         Float minimal_af
         Float min_mac
         Float max_missing
+        Float max_maf = 0.5
         File GroupFile
         # See RunStep2_singlevariant — Step 1 fits with the sparse GRM, so Step 2 needs it too.
         File? sparseGRM
@@ -438,9 +442,9 @@ task RunStep2_geneset {
                     ~{true="--is_Firth_beta=TRUE" false="--is_Firth_beta=FALSE" is_Firth_beta} \
                     --LOCO=FALSE \
                     --groupFile="~{GroupFile}" \
-                    --annotation_in_groupTest="non_coding_transcript_exon,start_lost,stop_gained;start_lost,missense,synonymous,frameshift,stop_gained,stop_lost,stop_retained,dloop" \
-                    --maxMAF_in_groupTest=0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5 \
-                    --lr_PCutoffforFirth=0.05 \
+                    --annotation_in_groupTest="non_coding_transcript_exon;start_lost;stop_gained,missense,synonymous,frameshift;stop_gained;stop_lost;stop_retained,dloop" \
+                    --maxMAF_in_groupTest=~{max_maf} \
+                    --pCutoffforFirth=0.05 \
                     --is_output_markerList_in_groupTest=TRUE \
                     --is_output_moreDetails=TRUE
                 rc=$?
