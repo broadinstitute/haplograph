@@ -232,7 +232,7 @@ pub fn count_kmer_from_read(
     info!("Pangenome K-mer Set: {:?}", pangenome_kmer_set.len());
 
     let (chromosome, start, end) = util::split_locus(locus.to_string());
-    let mut bam = util::open_bam_file(&read_path_str);
+    let mut bam = util::open_bam_file(&read_path_str)?;
     let tid = bam
         .header()
         .tid(chromosome.as_bytes())
