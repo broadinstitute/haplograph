@@ -654,9 +654,9 @@ fn main() -> Result<()> {
             rollingkmer_list,
             sample_id,
             data_technology,
-            pileup,
-            //window size
-            window_size,
+            // Reserved for the per-allele graph/assembly stage, not implemented yet.
+            pileup: _,
+            window_size: _,
             ploidy,
             verbose,
         } => {
@@ -679,31 +679,21 @@ fn main() -> Result<()> {
                 .split(",")
                 .map(|x| x.parse::<usize>().unwrap())
                 .collect();
-            let (selected_haplotypes, _distance) = haplopan::start(
+            let selection = haplopan::start(
                 &alignment_bam,
                 &pangenome_fasta,
                 &locus,
                 &rollingkmer_list_vec,
-                &output_prefix.to_string(),
-                &data_technology.to_string(),
+                &output_prefix,
+                &data_technology,
                 &sample_id,
                 ploidy,
             )?;
-            let is_homozygous = {
-                let unique_count = selected_haplotypes
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                unique_count < selected_haplotypes.len()
-            };
-
-            let tmp_bam_path = PathBuf::from(format!("{}.tmp.sorted.bam", output_prefix));
-            let tmp_fasta_path = PathBuf::from(format!("{}.tmp.ref.fasta", output_prefix));
-
-            let reference_seqs = util::get_all_ref_seq(&tmp_fasta_path.display().to_string());
-
-
-
+            info!(
+                "HaploPan selection: {:?} (distance {:.4}); summary: {}.haplopan.tsv, \
+                 realigned reads: {}.tmp.sorted.bam",
+                selection.haplotypes, selection.distance, output_prefix, output_prefix
+            );
         }
 
         Commands::DevTools(dev_tools_cmd) => {
