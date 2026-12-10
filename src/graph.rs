@@ -4,7 +4,7 @@ use crate::methyl;
 use crate::util;
 use anyhow::{Context, Result as AnyhowResult};
 use bio::io::fastq;
-use log::info;
+use log::{info, warn};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
@@ -241,6 +241,18 @@ pub fn start(
     info!("Processing {} windows in parallel", windows.len());
     let bam_path_str = bam_path.as_str();
 
+    // Pileup mode re-fetches the BAM multiple times per window with no prefetch;
+    // for many windows this dominates runtime. Warn so users prefer the prefetch path.
+    const PILEUP_WINDOW_WARN_THRESHOLD: usize = 200;
+    if pileup && windows.len() > PILEUP_WINDOW_WARN_THRESHOLD {
+        warn!(
+            "--pileup enabled for {} windows: each window re-fetches the BAM (no prefetch), \
+             which is slow for large regions. Consider dropping --pileup to use the single-fetch \
+             prefetch path.",
+            windows.len()
+        );
+    }
+
     if pileup {
         let mut indexed_results: Vec<(usize, WindowHapResult)> = windows
             .par_iter()
@@ -248,20 +260,22 @@ pub fn start(
             .map(
                 |(index, window)| -> AnyhowResult<(usize, WindowHapResult)> {
                     let (chromosome, start, end) = window;
-                    let result = util::with_thread_local_bam(bam_path_str, |bam| {
-                        intervals::start(
-                            bam,
-                            reference_fa,
-                            chromosome,
-                            *start,
-                            *end,
-                            sampleid,
-                            min_reads,
-                            frequency_min,
-                            primary_only,
-                            true,
-                            false,
-                        )
+                    let result = util::with_read_retry("window pileup", || {
+                        util::with_thread_local_bam(bam_path_str, |bam| {
+                            intervals::start(
+                                bam,
+                                reference_fa,
+                                chromosome,
+                                *start,
+                                *end,
+                                sampleid,
+                                min_reads,
+                                frequency_min,
+                                primary_only,
+                                true,
+                                false,
+                            )
+                        })
                     })
                     .with_context(|| {
                         format!("Failed to process window {}:{}-{}", chromosome, start, end)
@@ -284,8 +298,10 @@ pub fn start(
         );
     }
 
-    let prefetch = Arc::new(util::with_thread_local_bam(bam_path_str, |bam| {
-        extract::build_locus_prefetch(bam, windows, sampleid, primary_only)
+    let prefetch = Arc::new(util::with_read_retry("locus prefetch", || {
+        util::with_thread_local_bam(bam_path_str, |bam| {
+            extract::build_locus_prefetch(bam, windows, sampleid, primary_only)
+        })
     })?);
 
     let mut indexed_results: Vec<(usize, WindowHapResult)> = windows
