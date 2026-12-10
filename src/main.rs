@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod annot;
 mod asm;
 mod call;
 mod eval;
@@ -99,6 +100,95 @@ enum DevToolsCommands {
         /// Maximal sub-locus size used during haplograph (must match the haplograph run; default 200000)
         #[arg(long, default_value_t = 200_000)]
         maximal_locus_size: usize,
+
+        /// Verbose output
+        #[arg(long)]
+        verbose: bool,
+    },
+
+    /// Annotate gene copies in assemblies by exon alignment (Immuannot-like; calls
+    /// segmental-duplication copies separately). Writes {prefix}.annot.tsv for
+    /// scripts/hap_structure_plot.py, plus .gtf, .copies.tsv and .paf
+    #[command(name = "annot", arg_required_else_help = true)]
+    Annot {
+        /// Assembly FASTA(s) to annotate (region extracts or whole assemblies); omit to only build templates
+        #[arg(short, long, num_args = 1..)]
+        assembly: Vec<PathBuf>,
+
+        /// Prebuilt exon template FASTA ({fasta}.tsv must sit next to it)
+        #[arg(short, long, conflicts_with = "annotation")]
+        templates: Option<PathBuf>,
+
+        /// Annotated assemblies to build exon templates from: Immuannot GTF, GFF3, or annotation TSV
+        #[arg(long, num_args = 1..)]
+        annotation: Vec<PathBuf>,
+
+        /// FASTA(s) holding the annotated contigs (with --annotation)
+        #[arg(long, num_args = 1..)]
+        annotation_fasta: Vec<PathBuf>,
+
+        /// Output prefix
+        #[arg(short, long, default_value = "haplograph_annot")]
+        output_prefix: String,
+
+        /// Only use these genes' templates (keep paralog families whole so they compete)
+        #[arg(long, num_args = 1..)]
+        genes: Vec<String>,
+
+        /// Annotation feature holding the exons when building templates: exon or CDS
+        #[arg(long, default_value = "exon")]
+        feature: String,
+
+        /// Maximum distinct allele templates per gene
+        #[arg(long, default_value_t = 30)]
+        max_templates_per_gene: usize,
+
+        /// Exons shorter than this are padded with flanking sequence for seeding
+        #[arg(long, default_value_t = 50)]
+        min_query_len: i64,
+
+        /// Reuse an exon PAF (with cg:Z) instead of aligning
+        #[arg(long)]
+        paf: Option<PathBuf>,
+
+        /// Minimum identity of an exon hit
+        #[arg(long, default_value_t = 0.85)]
+        min_identity: f64,
+
+        /// Minimum aligned fraction of an exon
+        #[arg(long, default_value_t = 0.8)]
+        min_coverage: f64,
+
+        /// Copies with fewer than this fraction of the gene's exons are 'partial'
+        #[arg(long, default_value_t = 0.5)]
+        min_exon_frac: f64,
+
+        /// Copies below this identity to their best templates are 'low_identity'
+        #[arg(long, default_value_t = 0.93)]
+        min_gene_identity: f64,
+
+        /// Copies with more exons than this best matched by another gene are 'hybrid' (negative = off)
+        #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
+        max_hybrid_exons: i64,
+
+        /// Exon spacing limit: slack x template distance + extra_gap bp
+        #[arg(long, default_value_t = 1.5)]
+        slack: f64,
+
+        #[arg(long, default_value_t = 3000.0)]
+        extra_gap: f64,
+
+        /// Copies of different genes sharing more than this fraction of exonic bases compete
+        #[arg(long, default_value_t = 0.3)]
+        max_overlap: f64,
+
+        /// minimap2 -N: secondary hits kept per exon
+        #[arg(long, default_value_t = 5000)]
+        max_hits: i32,
+
+        /// Sample column from contig names (pansn: prefix before '#') or the file name (file)
+        #[arg(long, default_value = "pansn")]
+        sample_from: String,
 
         /// Verbose output
         #[arg(long)]
@@ -1052,6 +1142,65 @@ fn main() -> Result<()> {
                         &reference_fa,
                         maximal_locus_size,
                     )?;
+                }
+                DevToolsCommands::Annot {
+                    assembly,
+                    templates,
+                    annotation,
+                    annotation_fasta,
+                    output_prefix,
+                    genes,
+                    feature,
+                    max_templates_per_gene,
+                    min_query_len,
+                    paf,
+                    min_identity,
+                    min_coverage,
+                    min_exon_frac,
+                    min_gene_identity,
+                    max_hybrid_exons,
+                    slack,
+                    extra_gap,
+                    max_overlap,
+                    max_hits,
+                    sample_from,
+                    verbose,
+                } => {
+                    env_logger::Builder::from_default_env()
+                        .filter_level(if verbose {
+                            log::LevelFilter::Debug
+                        } else {
+                            log::LevelFilter::Info
+                        })
+                        .init();
+                    let job = annot::AnnotJob {
+                        assemblies: assembly,
+                        templates,
+                        annotations: annotation,
+                        annotation_fastas: annotation_fasta,
+                        paf,
+                        output_prefix,
+                        template_params: annot::TemplateParams {
+                            genes: (!genes.is_empty()).then_some(genes),
+                            feature,
+                            min_query_len,
+                            max_templates_per_gene,
+                            ..Default::default()
+                        },
+                        params: annot::AnnotParams {
+                            min_identity,
+                            min_coverage,
+                            min_exon_frac,
+                            min_gene_identity,
+                            max_hybrid_exons: usize::try_from(max_hybrid_exons).ok(),
+                            slack,
+                            extra_gap,
+                            max_overlap,
+                            max_hits,
+                            sample_from: sample_from.parse()?,
+                        },
+                    };
+                    annot::start(&job)?;
                 }
             }
         }

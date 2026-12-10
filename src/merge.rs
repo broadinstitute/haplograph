@@ -3,7 +3,7 @@ use crate::util;
 use anyhow::{bail, Context, Result as AnyhowResult};
 use bio::io::fasta::Reader as FastaReader;
 use log::{info, warn};
-use rust_htslib::bcf::{self, Read};
+use rust_htslib::bcf::{self, record::GenotypeAllele, Read};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -740,11 +740,36 @@ fn swap_genotype_haplotypes(record: &mut bcf::Record, number_of_haplotypes: usiz
         Err(_) => return,
     };
     let gt = genotypes.get(0);
-    let mut alleles = gt.deref().clone();
-    if alleles.len() >= 2 {
-        alleles.swap(0, 1);
-        let _ = record.push_genotypes(&alleles);
+    let alleles = gt.deref().clone();
+    if alleles.len() < 2 {
+        return;
     }
+    // Swap only the allele indices. The phase flag belongs to the position: htslib
+    // writes the separator before allele i from allele i's flag, so swapping whole
+    // `GenotypeAllele`s would move the first allele's (always unphased) flag into the
+    // second slot and turn every `1|0` into `0/1`.
+    let mut indices: Vec<Option<i32>> = alleles
+        .iter()
+        .map(|a| a.index().map(|i| i as i32))
+        .collect();
+    indices.swap(0, 1);
+    let swapped: Vec<GenotypeAllele> = alleles
+        .iter()
+        .zip(indices)
+        .map(|(orig, idx)| {
+            let phased = matches!(
+                orig,
+                GenotypeAllele::Phased(_) | GenotypeAllele::PhasedMissing
+            );
+            match (phased, idx) {
+                (true, Some(i)) => GenotypeAllele::Phased(i),
+                (false, Some(i)) => GenotypeAllele::Unphased(i),
+                (true, None) => GenotypeAllele::PhasedMissing,
+                (false, None) => GenotypeAllele::UnphasedMissing,
+            }
+        })
+        .collect();
+    let _ = record.push_genotypes(&swapped);
 }
 
 fn merge_vcf_files(
@@ -1039,6 +1064,50 @@ pub fn remove_segment_tmp_files(output_prefix: &str) -> AnyhowResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write one record per input genotype, swapping haplotypes before writing, and
+    /// return the GT strings as they appear in the VCF text.
+    fn swapped_gt_strings(genotypes: &[Vec<bcf::record::GenotypeAllele>]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("merge_swap_gt_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swap.vcf");
+        let mut header = bcf::Header::new();
+        header.push_record(b"##contig=<ID=chrX,length=1000>");
+        header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
+        header.push_sample(b"S");
+        {
+            let mut writer =
+                bcf::Writer::from_path(&path, &header, true, bcf::Format::Vcf).unwrap();
+            for (i, gt) in genotypes.iter().enumerate() {
+                let mut record = writer.empty_record();
+                record.set_rid(Some(0));
+                record.set_pos(10 + i as i64);
+                record.set_alleles(&[b"A", b"C", b"G"]).unwrap();
+                record.push_genotypes(gt).unwrap();
+                swap_genotype_haplotypes(&mut record, 2);
+                writer.write(&record).unwrap();
+            }
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        text.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.rsplit('\t').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn swap_genotype_haplotypes_keeps_phase() {
+        use bcf::record::GenotypeAllele::{Phased, Unphased};
+        let got = swapped_gt_strings(&[
+            vec![Unphased(1), Phased(0)],   // 1|0
+            vec![Unphased(0), Phased(1)],   // 0|1
+            vec![Unphased(1), Phased(1)],   // 1|1
+            vec![Unphased(1), Phased(2)],   // 1|2
+            vec![Unphased(0), Unphased(1)], // 0/1 (unphased input stays unphased)
+        ]);
+        assert_eq!(got, vec!["0|1", "1|0", "1|1", "2|1", "1/0"]);
+    }
 
     #[test]
     fn is_segment_tmp_artifact_matches_segment_not_merged_outputs() {
