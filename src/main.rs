@@ -1,9 +1,7 @@
 use anyhow::Result;
-use bio::io::fasta::Reader as FastaReader;
 use clap::{Args, Parser, Subcommand};
 use log::{info, warn};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -654,9 +652,9 @@ fn main() -> Result<()> {
             rollingkmer_list,
             sample_id,
             data_technology,
-            pileup,
+            pileup: _,
             //window size
-            window_size,
+            window_size: _,
             ploidy,
             verbose,
         } => {
@@ -679,7 +677,7 @@ fn main() -> Result<()> {
                 .split(",")
                 .map(|x| x.parse::<usize>().unwrap())
                 .collect();
-            let (selected_haplotypes, _distance) = haplopan::start(
+            let (_selected_haplotypes, _distance) = haplopan::start(
                 &alignment_bam,
                 &pangenome_fasta,
                 &locus,
@@ -689,18 +687,10 @@ fn main() -> Result<()> {
                 &sample_id,
                 ploidy,
             )?;
-            let is_homozygous = {
-                let unique_count = selected_haplotypes
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                unique_count < selected_haplotypes.len()
-            };
-
-            let tmp_bam_path = PathBuf::from(format!("{}.tmp.sorted.bam", output_prefix));
             let tmp_fasta_path = PathBuf::from(format!("{}.tmp.ref.fasta", output_prefix));
 
-            let reference_seqs = util::get_all_ref_seq(&tmp_fasta_path.display().to_string());
+            // Not used yet; kept so the command still re-reads the FASTA written by haplopan::start.
+            let _reference_seqs = util::get_all_ref_seq(&tmp_fasta_path.display().to_string());
         }
 
         Commands::DevTools(dev_tools_cmd) => {

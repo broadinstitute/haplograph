@@ -14,24 +14,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct NodeInfo {
-    pub nodename: String,
-    pub pos: usize,
     pub seq: String,
     pub cigar: String,
     pub support_reads: usize,
     pub allele_frequency: f64,
     pub methyl_info: HashMap<String, HashMap<usize, f32>>,
-    pub haplotype_index: Option<Vec<usize>>,
 }
+
+/// Edge payload, keyed by `(src, dst)` in the edge map. Computed for every edge but not yet
+/// written to the GFA (see `write_gfa_output`); kept as part of the graph model.
+#[allow(dead_code)]
 pub struct EdgeInfo {
-    pub src: String,
-    pub dst: String,
     pub overlap_ratio: f64,
     pub overlapping_reads: String,
 }
 
 pub type WindowHapResult = (
-    HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>,
+    intervals::HaplotypeMap,
     HashMap<String, (u64, u64)>,
     HashMap<String, Vec<u8>>,
     HashMap<String, String>,
@@ -43,7 +42,7 @@ fn read_base_name(read_key: &str) -> String {
 
 fn add_window_nodes(
     window: &(String, usize, usize),
-    final_hap_list_index: &HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>,
+    final_hap_list_index: &intervals::HaplotypeMap,
     node_info: &mut HashMap<String, NodeInfo>,
 ) {
     for (i, (final_haplotype_seq, (cigar, read_dict, allele_frequency))) in
@@ -52,16 +51,13 @@ fn add_window_nodes(
         let read_vector_len = read_dict.len();
         let node_id = format!("H.{}:{}-{}.{}", window.0, window.1, window.2, i);
         node_info.insert(
-            node_id.clone(),
+            node_id,
             NodeInfo {
-                nodename: node_id,
-                pos: window.1,
                 seq: final_haplotype_seq.clone(),
                 cigar: cigar.clone(),
                 support_reads: read_vector_len,
                 allele_frequency: *allele_frequency,
                 methyl_info: read_dict.clone(),
-                haplotype_index: None,
             },
         );
     }
@@ -70,11 +66,8 @@ fn add_window_nodes(
 fn add_adjacent_window_edges(
     window: &(String, usize, usize),
     next_window: &(String, usize, usize),
-    final_hap_list_index: &HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>,
-    next_final_hap_list_index: &HashMap<
-        String,
-        (String, HashMap<String, HashMap<usize, f32>>, f64),
-    >,
+    final_hap_list_index: &intervals::HaplotypeMap,
+    next_final_hap_list_index: &intervals::HaplotypeMap,
     edge_info: &mut HashMap<(String, String), EdgeInfo>,
     min_reads: usize,
 ) {
@@ -107,8 +100,6 @@ fn add_adjacent_window_edges(
                 edge_info.insert(
                     (node_id.clone(), next_node_id.clone()),
                     EdgeInfo {
-                        src: node_id.clone(),
-                        dst: next_node_id,
                         overlap_ratio,
                         overlapping_reads: overlapping_reads.join(","),
                     },
@@ -225,10 +216,13 @@ pub fn write_gfa_output(
     Ok(())
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
-    bam_path: &String,
+    bam_path: &str,
     windows: &Vec<(String, usize, usize)>,
-    reference_fa: &Vec<fastq::Record>,
+    reference_fa: &[fastq::Record],
     sampleid: &String,
     min_reads: usize,
     methyl_threshold: f32,
@@ -239,7 +233,7 @@ pub fn start(
     _minimal_gap_length: usize,
 ) -> AnyhowResult<()> {
     info!("Processing {} windows in parallel", windows.len());
-    let bam_path_str = bam_path.as_str();
+    let bam_path_str = bam_path;
 
     if pileup {
         let mut indexed_results: Vec<(usize, WindowHapResult)> = windows
@@ -371,7 +365,7 @@ mod graph_e2e_tests {
         let output_prefix = "test_tp53_graph_e2e";
 
         graph_start(
-            &bam_path.to_string(),
+            bam_path,
             &windows,
             &reference,
             &"HG00097".to_string(),

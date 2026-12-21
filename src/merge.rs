@@ -14,18 +14,24 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_OVERLAP_BP: usize = 500;
 
 #[derive(Debug, Clone)]
+// `hap_index` and `read_names` are filled from the FASTA header but not read on this branch;
+// kept because in-flight work (hs_haplopan_dosage_fix) still constructs these with them.
 struct ParsedHaplotype {
+    #[allow(dead_code)]
     hap_index: usize,
     chromosome: String,
     ref_start: usize,
     ref_end: usize,
     sequence: String,
     path: Vec<String>,
+    #[allow(dead_code)]
     read_names: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
 struct Segment {
+    // Not read on this branch; kept because in-flight work (hs_haplopan_dosage_fix) sets it.
+    #[allow(dead_code)]
     index: usize,
     prefix: String,
     ref_start: usize,
@@ -86,28 +92,6 @@ pub fn plan_locus_chunks(
         start_pos += step;
     }
     Ok(chunks)
-}
-
-/// Discover `{output_prefix}_0`, `{output_prefix}_1`, … segment prefixes in order.
-pub fn discover_segment_prefixes(output_prefix: &str) -> AnyhowResult<Vec<String>> {
-    let mut prefixes = Vec::new();
-    let mut index = 0usize;
-    loop {
-        let candidate = format!("{output_prefix}_{index}");
-        let fasta_path = PathBuf::from(format!("{candidate}.fasta"));
-        if fasta_path.exists() {
-            prefixes.push(candidate);
-            index += 1;
-        } else if index == 0 {
-            bail!(
-                "No segment FASTA found at {}.fasta — run haplograph on a large locus first",
-                candidate
-            );
-        } else {
-            break;
-        }
-    }
-    Ok(prefixes)
 }
 
 fn parse_fasta_header(header: &str) -> AnyhowResult<(String, usize, usize, usize, Vec<String>)> {
@@ -489,6 +473,9 @@ fn stitch_fasta(
     }
 
     let mut output = HashMap::new();
+    // `global_hap` indexes a different row of `global_to_local` for each chunk, so it cannot
+    // be turned into an iterator over one row as needless_range_loop suggests.
+    #[allow(clippy::needless_range_loop)]
     for global_hap in 0..number_of_haplotypes {
         let mut stitched = String::new();
         let mut tracked_ref_start = locus_start;
@@ -613,6 +600,9 @@ fn merge_methyl_beds(
     number_of_haplotypes: usize,
     output_prefix: &str,
 ) -> AnyhowResult<()> {
+    // `global_hap` indexes a different row of `global_to_local` for each chunk, so it cannot
+    // be turned into an iterator over one row as needless_range_loop suggests.
+    #[allow(clippy::needless_range_loop)]
     for global_hap in 0..number_of_haplotypes {
         let mut merged_rows = Vec::new();
         let mut asm_offset = 0usize;

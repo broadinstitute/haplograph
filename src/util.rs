@@ -26,20 +26,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use url::Url;
 
-pub fn reverse_complement(kmer: &str) -> String {
-    kmer.chars()
-        .rev()
-        .map(|c| match c {
-            'A' => 'T',
-            'T' => 'A',
-            'C' => 'G',
-            'G' => 'C',
-            'N' => 'N',
-            _ => panic!("Unexpected character: {}", c),
-        })
-        .collect()
-}
-
 pub fn write_fasta(
     all_sequences: &HashMap<String, String>,
     output_filename: &PathBuf,
@@ -112,8 +98,8 @@ pub fn get_rg_to_sm_mapping(bam: &IndexedReader) -> HashMap<String, String> {
 
     let rg_sm_map: HashMap<String, String> = header
         .to_hashmap()
-        .into_iter()
-        .flat_map(|(_, records)| records)
+        .into_values()
+        .flatten()
         .filter(|record| record.contains_key("ID") && record.contains_key("SM"))
         .map(|record| (record["ID"].clone(), record["SM"].clone()))
         .collect();
@@ -328,7 +314,7 @@ impl ReferenceFasta {
     }
 }
 
-pub fn get_all_ref_seq(reference_fa: &String) -> Vec<fastq::Record> {
+pub fn get_all_ref_seq(reference_fa: &str) -> Vec<fastq::Record> {
     if reference_fa.ends_with(".gz") {
         return read_fasta_streaming(reference_fa);
     }
@@ -562,6 +548,10 @@ pub fn gap_open_aligner(reference: &str, sequence: &str) -> String {
 
 pub fn import_bed(bed_file: &String) -> Vec<(String, usize, usize)> {
     let mut bed_list = Vec::new();
+    // TODO: the `.gz` branch reads the file without decompressing it, so it is identical to
+    // the plain-text branch. Adding a GzDecoder here would change behaviour, so it is left
+    // for a separate fix.
+    #[allow(clippy::if_same_then_else)]
     if bed_file.ends_with(".gz") {
         let file = File::open(bed_file).unwrap();
         let reader = BufReader::new(file);
@@ -659,7 +649,7 @@ pub fn jaccard_distance(vector1: &[bool], vector2: &[bool]) -> f64 {
 
 /// Generate a null distribution through permutation testing
 fn get_null_distribution(
-    records: &Vec<String>,
+    records: &[String],
     matrix: &Array2<f64>,
     permutation_round: usize,
 ) -> Vec<f64> {
@@ -708,14 +698,14 @@ fn get_null_distribution(
 
 /// Calculate statistics for observed data
 fn calculate_observation_statistics(
-    recordlist: &Vec<String>,
+    recordlist: &[String],
     index: usize,
     matrix: &Array2<f64>,
 ) -> f64 {
     let vector = &matrix.slice(s![index, ..]);
     let mut all_coefficients = Vec::new();
 
-    for (i, other_index) in recordlist.iter().enumerate() {
+    for i in 0..recordlist.len() {
         if i == index {
             continue;
         }
@@ -759,7 +749,7 @@ pub fn permutation_test(
 ) -> Vec<String> {
     let bar = ProgressBar::new(node_list.len() as u64);
     let statistics = get_null_distribution(&node_list, matrix, permutation_round);
-    let (indices, collected_values): (Vec<_>, Vec<_>) = (0..node_list.len())
+    let (_, collected_values): (Vec<_>, Vec<_>) = (0..node_list.len())
         .into_par_iter()
         .map(|i| {
             bar.inc(1);

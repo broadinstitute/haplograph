@@ -1,6 +1,6 @@
-use log::{debug, warn};
+use log::warn;
 use rust_htslib::bam::Record;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub fn get_methylation_read(
     r: &Record,
@@ -12,34 +12,32 @@ pub fn get_methylation_read(
     let forward_sequence = String::from_utf8_lossy(&r.seq().as_bytes()).to_string();
 
     if let Ok(mods) = r.basemods_iter() {
-        for res in mods {
-            if let Ok((position, m)) = res {
-                if m.modified_base as u8 as char != mod_char {
-                    continue;
-                }
-                if position < start as i32 || position > end as i32 {
-                    continue;
-                }
-                let pos_usize = position as usize;
-                let qual = m.qual as f32 / 255.0;
-                let motif: String = if r.is_reverse() {
-                    forward_sequence[pos_usize - 1..pos_usize + 1].to_string()
-                } else {
-                    forward_sequence[pos_usize..pos_usize + 2].to_string()
-                };
+        for (position, m) in mods.flatten() {
+            if m.modified_base as u8 as char != mod_char {
+                continue;
+            }
+            if position < start as i32 || position > end as i32 {
+                continue;
+            }
+            let pos_usize = position as usize;
+            let qual = m.qual as f32 / 255.0;
+            let motif: String = if r.is_reverse() {
+                forward_sequence[pos_usize - 1..pos_usize + 1].to_string()
+            } else {
+                forward_sequence[pos_usize..pos_usize + 2].to_string()
+            };
 
-                if motif == "CG" {
-                    if r.is_reverse() {
-                        if pos_usize as i32 - start as i32 - 1 > 0 {
-                            methyl_pos_dict.insert(pos_usize - 1 - start, qual);
-                        }
-                    } else {
-                        methyl_pos_dict.insert(pos_usize - start, qual);
+            if motif == "CG" {
+                if r.is_reverse() {
+                    if pos_usize as i32 - start as i32 - 1 > 0 {
+                        methyl_pos_dict.insert(pos_usize - 1 - start, qual);
                     }
                 } else {
-                    warn!("Unexpected motif: {},{},{}", pos_usize, qual, motif);
-                    continue;
+                    methyl_pos_dict.insert(pos_usize - start, qual);
                 }
+            } else {
+                warn!("Unexpected motif: {},{},{}", pos_usize, qual, motif);
+                continue;
             }
         }
     }
@@ -52,7 +50,7 @@ pub fn aggregate_methylation_reads(
     min_methyl_threshold: f32,
 ) -> HashMap<usize, f32> {
     let mut aggregated_methyl_pos_dict: HashMap<usize, Vec<f32>> = HashMap::new();
-    for (read_name, methyl_info) in methyl_all_reads.iter() {
+    for methyl_info in methyl_all_reads.values() {
         for (pos, qual) in methyl_info.iter() {
             aggregated_methyl_pos_dict
                 .entry(*pos)
@@ -82,32 +80,4 @@ pub fn aggregate_methylation_reads(
         mod_score_dict.insert(*pos, mod_score);
     }
     mod_score_dict
-}
-
-pub fn start(
-    bam_records: HashMap<String, Record>,
-    read_coordinates: &HashMap<String, (u64, u64)>,
-) -> HashMap<String, HashMap<usize, f32>> {
-    debug!("Processing Methylation Signals from BAM file");
-    let mut read_name_set = HashSet::new();
-    let mut methyl_all_reads: HashMap<String, HashMap<usize, f32>> = HashMap::new();
-    let mut strand_dict: HashMap<String, bool> = HashMap::new();
-    for (read_name, r) in bam_records.iter() {
-        if r.is_unmapped() {
-            continue;
-        }
-        if r.is_supplementary() {
-            continue;
-        }
-        if !read_coordinates.contains_key(read_name) {
-            continue;
-        }
-        let (read_start, read_end) = *read_coordinates.get(read_name).unwrap();
-        strand_dict.insert(read_name.clone(), r.is_reverse());
-        read_name_set.insert(read_name.clone());
-
-        let methyl_pos_dict = get_methylation_read(r, read_start as usize, read_end as usize, 'm');
-        methyl_all_reads.insert(read_name.clone(), methyl_pos_dict);
-    }
-    methyl_all_reads
 }

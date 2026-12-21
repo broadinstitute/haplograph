@@ -8,10 +8,13 @@ use rayon::prelude::*;
 use rust_htslib::bcf::{self};
 use std::path::PathBuf;
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     bam_path: &String,
     windows: &Vec<(String, usize, usize)>,
-    reference_fa: &Vec<fastq::Record>,
+    reference_fa: &[fastq::Record],
     sampleid: &String,
     min_reads: usize,
     frequency_min: f64,
@@ -23,7 +26,8 @@ pub fn start(
 ) -> AnyhowResult<()> {
     if default_file_format == "fasta" {
         debug!("Processing {} windows in parallel", windows.len());
-        let final_hap_list: Vec<_> = windows
+        // Results are not written in FASTA mode yet; only errors are surfaced.
+        windows
             .par_iter()
             .map(|window| {
                 let (chromosome, start, end) = window;
@@ -92,11 +96,11 @@ pub fn start(
             bcf::Writer::from_path(output_file.clone(), &header, false, bcf::Format::Vcf)
                 .expect("Failed to create BCF writer");
 
-        for (i, window) in windows.iter().enumerate() {
+        for window in windows.iter() {
             let (chromosome, start, end) = window;
             let referene_record = reference_fa
                 .iter()
-                .find(|r| r.id().to_string() == *chromosome)
+                .find(|r| r.id() == chromosome.as_str())
                 .unwrap();
             let reference_sequence = String::from_utf8_lossy(referene_record.seq()).to_string();
             let reference_name = referene_record.id().to_string();
@@ -125,7 +129,7 @@ pub fn start(
             let mut coverage = 0;
             let mut haplotype_info_sorted = haplotype_info.iter().collect::<Vec<_>>();
             haplotype_info_sorted.sort_by(|a, b| a.0.cmp(b.0));
-            for (hap, (cigar, reads, allele_frequency)) in haplotype_info_sorted.iter() {
+            for (hap, (_, reads, allele_frequency)) in haplotype_info_sorted.iter() {
                 coverage += reads.len();
                 let mod_score_dict =
                     methyl::aggregate_methylation_reads(reads.clone(), methyl_threshold);
@@ -143,9 +147,10 @@ pub fn start(
             let mut record_list = ref_record_list;
             record_list.extend(alt_record_list);
 
-            record.set_rid(Some(reference_id as u32));
+            record.set_rid(Some(reference_id));
             record.set_pos(*start as i64);
-            record.set_id(b".");
+            // Result was already ignored here; keep that behaviour explicitly.
+            let _ = record.set_id(b".");
             record
                 .set_alleles(
                     &record_list
