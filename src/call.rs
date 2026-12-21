@@ -19,6 +19,8 @@ pub struct Variant {
     pub alt_allele: String,
     pub variant_type: String,
     pub allele_count: usize,
+    // Set on every variant (provenance) but nothing reads it yet.
+    #[allow(dead_code)]
     pub node_id: String,
     pub haplotype_index: Option<Vec<usize>>,
 }
@@ -67,6 +69,9 @@ fn tech_error_rate(tech: &str) -> f64 {
     }
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn get_variants_from_cigar(
     cigar: &str,
     ref_name: &str,
@@ -262,7 +267,6 @@ fn collapse_identical_records(variants: Vec<Variant>) -> Vec<Variant> {
         let alt_allele = current_var.alt_allele;
         let variant_type = current_var.variant_type;
         let allele_count = current_var.allele_count;
-        let node_id = current_var.node_id;
         let haplotype_index = current_var.haplotype_index;
         let key = (
             chromosome,
@@ -336,12 +340,15 @@ fn find_coverage_from_node_info(
     coverage
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn write_vcf(
     variants: &[Variant],
     coverage: &HashMap<usize, usize>,
     output_prefix: String,
     sample_id: &str,
-    reference_seqs: &Vec<fastq::Record>,
+    reference_seqs: &[fastq::Record],
     haplotype_number: usize,
     phase_variants: bool,
     sequencing_technology: &str,
@@ -449,7 +456,8 @@ pub fn write_vcf(
         let rid = header_view.name2rid(variant_chromosome.as_bytes()).unwrap();
         record.set_rid(Some(rid));
         record.set_pos(variant_pos as i64 - 1);
-        record.set_id(b".");
+        // Result was already ignored here; keep that behaviour explicitly.
+        let _ = record.set_id(b".");
         let mut all_variant_alleles = vec![variant_ref_allele];
         all_variant_alleles.extend(variant_alt_allele);
         record
@@ -518,7 +526,7 @@ pub fn write_vcf(
             if var_list.len() == 1 {
                 genotype_list.push(GenotypeAllele::Unphased(0));
             }
-            for (index, variant) in var_list.iter().enumerate() {
+            for index in 0..var_list.len() {
                 genotype_list.push(GenotypeAllele::Unphased(index as i32 + 1));
             }
         }
@@ -530,7 +538,7 @@ pub fn write_vcf(
         writer.write(&record).expect("Failed to write record");
     }
 
-    info!("Created compressed VCF: {}", &output_file.display());
+    info!("Created compressed VCF: {}", output_file.display());
 
     Ok(())
 }
@@ -538,7 +546,7 @@ pub fn write_vcf(
 pub fn get_variants_from_node(
     node_info: &HashMap<String, asm::NodeInfo>,
     node_id: String,
-    reference_seqs: &Vec<fastq::Record>,
+    reference_seqs: &[fastq::Record],
 ) -> AnyhowResult<HashMap<String, HashSet<String>>> {
     let n_info = node_info.get(&node_id).unwrap().clone();
     let cigar = n_info.cigar.clone().trim_matches('"').to_string();
@@ -565,7 +573,7 @@ pub fn get_variants_from_node(
         "".to_string()
     };
 
-    let (variants, poscounts) = get_variants_from_cigar(
+    let (variants, _) = get_variants_from_cigar(
         cigar.as_str(),
         &chromosome,
         ref_seq.as_str(),
@@ -595,11 +603,11 @@ pub fn get_variants_from_node(
 
 pub fn get_variants_from_path(
     node_info: &HashMap<String, asm::NodeInfo>,
-    primary_haplotypes: &HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
+    primary_haplotypes: &asm::HaplotypePaths,
     reference_seqs: &fastq::Record,
 ) -> (Vec<Variant>, Vec<Variant>) {
     let mut phased_nodes = HashSet::new();
-    for (hap_index, info_list) in primary_haplotypes.clone().iter() {
+    for info_list in primary_haplotypes.clone().values() {
         let (path, _, _, _, _) = info_list.clone();
         for node in path.iter() {
             phased_nodes.insert(node.clone());
@@ -609,7 +617,7 @@ pub fn get_variants_from_path(
     let all_nodes = node_info.keys().cloned().collect::<Vec<_>>();
     let somatic_nodes = all_nodes
         .iter()
-        .filter(|x| !phased_nodes.contains(x.clone()))
+        .filter(|x| !phased_nodes.contains(*x))
         .collect::<Vec<_>>();
     info!("all_nodes: {:?}", all_nodes.len());
     info!("phased_nodes: {:?}", phased_nodes.len());
@@ -702,7 +710,7 @@ pub fn get_variants_from_path(
     let mut somatic_variants = Vec::new();
     let mut somatic_collapsed_variants = HashMap::new();
     for node_id in somatic_nodes.iter() {
-        let node_dict = node_info.get(node_id.clone()).unwrap();
+        let node_dict = node_info.get(*node_id).unwrap();
         let cigar = node_dict.cigar.clone().trim_matches('"').to_string();
         let alt_seq = node_dict.seq.clone().trim_matches('"').to_string();
         let locus = node_id.split(".").collect::<Vec<_>>()[1];
@@ -742,7 +750,7 @@ pub fn get_variants_from_path(
                 .push(var.clone());
         }
     }
-    for (key, variants) in somatic_collapsed_variants.iter() {
+    for variants in somatic_collapsed_variants.values() {
         let mut somatic_variant = variants[0].clone();
         somatic_variant.haplotype_index = Some(Vec::new());
         somatic_variant.allele_count = variants.iter().map(|v| v.allele_count).sum();
@@ -757,7 +765,7 @@ pub fn get_variants_from_path(
 /// and the variant-read matrix, so `get_variants_from_node` runs once per node.
 pub fn build_var_read_map(
     node_info: &HashMap<String, asm::NodeInfo>,
-    reference_seqs: &Vec<fastq::Record>,
+    reference_seqs: &[fastq::Record],
 ) -> AnyhowResult<HashMap<String, HashSet<String>>> {
     let mut var_read_map: HashMap<String, HashSet<String>> = HashMap::new();
     for node in node_info.keys().cloned().collect::<Vec<_>>() {
@@ -770,7 +778,9 @@ pub fn build_var_read_map(
 }
 
 /// Distinct alt-supporting read count per variant key, derived from the shared map.
-fn ad_map_from_var_read_map(var_read_map: &HashMap<String, HashSet<String>>) -> HashMap<String, usize> {
+fn ad_map_from_var_read_map(
+    var_read_map: &HashMap<String, HashSet<String>>,
+) -> HashMap<String, usize> {
     var_read_map
         .iter()
         .map(|(k, v)| (k.clone(), v.len()))
@@ -801,15 +811,18 @@ fn matrix_from_var_read_map(
     (matrix, var_list, read_list)
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     graph_filename: &PathBuf,
-    reference_seqs: &Vec<fastq::Record>,
-    primary_haplotypes: &HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
-    sampleid: &String,
+    reference_seqs: &[fastq::Record],
+    primary_haplotypes: &asm::HaplotypePaths,
+    sampleid: &str,
     output_prefix: &String,
     haplotype_number: usize,
     sequencing_technology: &String,
-    preloaded_graph: Option<(HashMap<String, asm::NodeInfo>, HashMap<String, Vec<String>>)>,
+    preloaded_graph: Option<asm::Graph>,
 ) -> AnyhowResult<()> {
     let (node_info, _edge_info) = match preloaded_graph {
         Some((node_info, edge_info)) => (node_info, edge_info),

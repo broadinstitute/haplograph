@@ -337,30 +337,30 @@ pub fn mean_depth(
         bam.fetch((chromosome.as_bytes(), start as u64, end as u64))?;
 
         let mean = if region_len <= MEAN_DEPTH_SAMPLE_STEP * 2 {
-        let mut depth_at = vec![0u32; region_len];
-        for pileup_result in bam.pileup() {
-            let pileup = pileup_result?;
-            let pos = pileup.pos() as usize;
-            if pos >= start && pos < end {
-                depth_at[pos - start] = pileup.depth();
+            let mut depth_at = vec![0u32; region_len];
+            for pileup_result in bam.pileup() {
+                let pileup = pileup_result?;
+                let pos = pileup.pos() as usize;
+                if pos >= start && pos < end {
+                    depth_at[pos - start] = pileup.depth();
+                }
             }
-        }
-        depth_at.iter().map(|d| *d as u64).sum::<u64>() as f64 / region_len as f64
-    } else {
-        let sample_count = region_len.div_ceil(MEAN_DEPTH_SAMPLE_STEP);
-        let mut depth_samples = vec![0u32; sample_count];
-        for pileup_result in bam.pileup() {
-            let pileup = pileup_result?;
-            let pos = pileup.pos() as usize;
-            if pos < start || pos >= end {
-                continue;
+            depth_at.iter().map(|d| *d as u64).sum::<u64>() as f64 / region_len as f64
+        } else {
+            let sample_count = region_len.div_ceil(MEAN_DEPTH_SAMPLE_STEP);
+            let mut depth_samples = vec![0u32; sample_count];
+            for pileup_result in bam.pileup() {
+                let pileup = pileup_result?;
+                let pos = pileup.pos() as usize;
+                if pos < start || pos >= end {
+                    continue;
+                }
+                let offset = pos - start;
+                if offset.is_multiple_of(MEAN_DEPTH_SAMPLE_STEP) {
+                    depth_samples[offset / MEAN_DEPTH_SAMPLE_STEP] = pileup.depth();
+                }
             }
-            let offset = pos - start;
-            if offset.is_multiple_of(MEAN_DEPTH_SAMPLE_STEP) {
-                depth_samples[offset / MEAN_DEPTH_SAMPLE_STEP] = pileup.depth();
-            }
-        }
-        depth_samples.iter().map(|d| *d as u64).sum::<u64>() as f64 / sample_count as f64
+            depth_samples.iter().map(|d| *d as u64).sum::<u64>() as f64 / sample_count as f64
         };
         Ok(mean)
     })?;

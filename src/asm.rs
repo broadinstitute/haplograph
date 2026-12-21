@@ -16,12 +16,35 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::path::PathBuf;
 
+/// A loaded graph: `(node id -> node record, node id -> successor node ids)`.
+pub type Graph = (HashMap<String, NodeInfo>, HashMap<String, Vec<String>>);
+/// One assembled haplotype: `(node ids, sequence, supporting reads, total support, span)`.
+pub type HaplotypePath = (Vec<String>, String, HashSet<String>, usize, usize);
+/// Best haplotype path per haplotype index.
+pub type HaplotypePaths = HashMap<usize, HaplotypePath>;
+/// Assembly output: `(best path per haplotype, node records, edges)`.
+pub type Assembly = (
+    HaplotypePaths,
+    HashMap<String, NodeInfo>,
+    HashMap<String, Vec<String>>,
+);
+/// A path through the graph with the haplotype indices it is consistent with.
+#[cfg(test)]
+type ConstrainedPath = (Vec<String>, HashSet<usize>);
+/// An unscored path: `(node ids, sequence, supporting reads)`.
+#[cfg(test)]
+type PathSequence = (Vec<String>, String, HashSet<String>);
+
 #[derive(Debug, Clone)]
 pub struct NodeInfo {
     pub seq: String,
     pub cigar: String,
     pub support_reads: usize,
+    // Raw GFA attributes kept on the node record; nothing reads them yet
+    // (`read_names_set` is the parsed form used everywhere).
+    #[allow(dead_code)]
     pub allele_frequency: String,
+    #[allow(dead_code)]
     pub read_names: String,
     /// Parsed, deduplicated read base names (the `read_names` string is only
     /// parsed once, at graph load, instead of on every `get_read_name_list`).
@@ -38,9 +61,7 @@ pub fn parse_read_names(read_names: &str) -> HashSet<String> {
         .collect()
 }
 
-pub fn load_graph(
-    filename: &PathBuf,
-) -> AnyhowResult<(HashMap<String, NodeInfo>, HashMap<String, Vec<String>>)> {
+pub fn load_graph(filename: &PathBuf) -> AnyhowResult<Graph> {
     let file = File::open(filename)?;
     let reader: Box<dyn BufRead> = if filename.ends_with(".gz") {
         Box::new(BufReader::new(GzDecoder::new(file)))
@@ -110,6 +131,7 @@ pub fn load_graph(
     Ok((node_info, edge_info))
 }
 
+#[cfg(test)]
 pub fn find_source_node(edge_info: &HashMap<String, Vec<String>>) -> Vec<String> {
     let mut source_nodes = HashSet::new();
     let mut target_nodes = HashSet::new();
@@ -129,7 +151,7 @@ pub fn find_parallele_nodes(
     node_info: &HashMap<String, NodeInfo>,
 ) -> HashMap<String, HashSet<String>> {
     let mut all_nodes: HashMap<String, HashSet<String>> = HashMap::new();
-    for (node, node_info) in node_info.iter() {
+    for node in node_info.keys() {
         let interval_name = node.split(".").collect::<Vec<_>>()[1];
         all_nodes
             .entry(interval_name.to_string().clone())
@@ -211,7 +233,7 @@ pub fn identify_heterozygous_nodes(
             if candidates.len() < 2 {
                 return None;
             }
-            candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.1.len()));
 
             let max_k = hap_number.min(candidates.len());
             let mut chosen: Option<Vec<String>> = None;
@@ -510,8 +532,8 @@ pub fn cluster_partition_reads(
                     let mut best_frac = f64::MAX;
                     let mut best_overlap = 0usize;
                     let mut found = false;
-                    for cl in 0..eff_k {
-                        let (dis, ov) = read_centroid_disagreement(&reads[c], &centroids[cl]);
+                    for (cl, centroid) in centroids.iter().enumerate() {
+                        let (dis, ov) = read_centroid_disagreement(&reads[c], centroid);
                         if ov < CLUSTER_MIN_OVERLAP {
                             continue;
                         }
@@ -582,7 +604,7 @@ pub fn cluster_partition_reads(
         clusters[cl.min(k - 1)].push(idx);
     }
     // Largest cluster first for deterministic, stable haplotype indexing.
-    clusters.sort_by(|a, b| b.len().cmp(&a.len()));
+    clusters.sort_by_key(|c| std::cmp::Reverse(c.len()));
     (clusters, corrections)
 }
 
@@ -640,11 +662,11 @@ fn construct_het_interval_matrix(
 
     // Sort intervals by start position for a deterministic row order.
     let mut het_nodes: Vec<String> = Vec::new();
-    for (interval, nodes) in heterozygous_nodes.iter() {
+    for nodes in heterozygous_nodes.values() {
         het_nodes.extend(nodes.iter().cloned());
     }
     info!("het_nodes: {:?}", het_nodes.len());
-    het_nodes.sort_by(|a, b| a.cmp(b));
+    het_nodes.sort();
 
     let n_reads = read_list.len();
     let n_rows = het_nodes.len();
@@ -773,7 +795,7 @@ pub fn find_most_supported_path(
     interval_list.sort(); // ascending order a < b
                           // should also consider the edge connectivity
     let haplotype = 0;
-    for (interval_name, node_vec) in all_nodes.iter() {
+    for node_vec in all_nodes.values() {
         if node_vec.len() < 2 {
             let node_id = node_vec.iter().next().unwrap().clone();
             node_haplotype
@@ -786,7 +808,7 @@ pub fn find_most_supported_path(
                 let read_name_list = get_read_name_list(node_info, node.clone());
                 node_support.push((node.clone(), read_name_list.len()));
             }
-            node_support.sort_by(|a, b| b.1.cmp(&a.1)); // descending order a > b
+            node_support.sort_by_key(|n| std::cmp::Reverse(n.1)); // descending order a > b
             let node_id = node_support[0].0.clone();
             node_haplotype
                 .entry(node_id)
@@ -821,12 +843,13 @@ pub fn get_read_name_list(
     node_info.get(&node_id).unwrap().read_names_set.clone()
 }
 
+#[cfg(test)]
 pub fn enumerate_all_paths_with_haplotype(
     _node_info: &HashMap<String, NodeInfo>,
     edge_info: &HashMap<String, Vec<String>>,
     node_haplotype: &HashMap<String, HashSet<usize>>,
     haplotype_number: usize,
-) -> std::result::Result<Vec<(Vec<String>, HashSet<usize>)>, Box<dyn Error>> {
+) -> std::result::Result<Vec<ConstrainedPath>, Box<dyn Error>> {
     let source_nodes = find_source_node(edge_info);
     let mut all_paths = Vec::new();
     let mut haplotype_index = HashSet::new();
@@ -858,11 +881,12 @@ pub fn enumerate_all_paths_with_haplotype(
     Ok(all_paths)
 }
 
+#[cfg(test)]
 fn dfs_traverse_with_haplotype_constrains(
     current_node: &String,
     edge_info: &HashMap<String, Vec<String>>,
     current_path: &mut Vec<String>,
-    all_paths: &mut Vec<(Vec<String>, HashSet<usize>)>,
+    all_paths: &mut Vec<ConstrainedPath>,
     haplotype_index: &mut HashSet<usize>,
     node_haplotype: &HashMap<String, HashSet<usize>>,
 ) {
@@ -901,12 +925,13 @@ fn dfs_traverse_with_haplotype_constrains(
     }
 }
 
+#[cfg(test)]
 pub fn construct_sequences_from_haplotype_path(
     node_info: &HashMap<String, NodeInfo>,
-    all_paths: &Vec<(Vec<String>, HashSet<usize>)>,
-) -> HashMap<usize, Vec<(Vec<String>, String, HashSet<String>)>> {
+    all_paths: &[ConstrainedPath],
+) -> HashMap<usize, Vec<PathSequence>> {
     let mut all_sequences = HashMap::new();
-    for (path_index, (path, haplotype_index)) in all_paths.iter().enumerate() {
+    for (path, haplotype_index) in all_paths.iter() {
         let mut sequence = String::new();
         let mut read_names = HashSet::new();
 
@@ -939,12 +964,12 @@ pub fn construct_sequences_from_haplotype_path(
 }
 
 pub fn write_graph_path_fasta(
-    all_sequences: &HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
+    all_sequences: &HaplotypePaths,
     output_filename: &PathBuf,
 ) -> std::result::Result<(), Box<dyn Error>> {
     let mut file = File::create(output_filename)?;
     let chars_per_line = 60;
-    for (index, (path, sequence, supported_reads, supports, span)) in all_sequences.iter() {
+    for (index, (path, sequence, supported_reads, _supports, _span)) in all_sequences.iter() {
         let chromosome = path[0].split(".").collect::<Vec<_>>()[1]
             .split(":")
             .collect::<Vec<_>>()[0];
@@ -975,7 +1000,8 @@ pub fn write_graph_path_fasta(
     Ok(())
 }
 
-pub fn get_supports(node_info: &HashMap<String, NodeInfo>, path: &Vec<String>) -> usize {
+#[cfg(test)]
+pub fn get_supports(node_info: &HashMap<String, NodeInfo>, path: &[String]) -> usize {
     let mut supports = 0_usize;
     for node in path.iter() {
         let read_set = get_read_name_list(node_info, node.clone());
@@ -1049,7 +1075,7 @@ pub fn find_best_haplotype_paths_dp(
     edge_info: &HashMap<String, Vec<String>>,
     node_haplotype: &HashMap<String, HashSet<usize>>,
     haplotype_number: usize,
-) -> HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)> {
+) -> HaplotypePaths {
     let mut pred_map: HashMap<String, Vec<String>> = HashMap::new();
     for (src, dsts) in edge_info.iter() {
         for dst in dsts {
@@ -1072,8 +1098,7 @@ pub fn find_best_haplotype_paths_dp(
         }
     }
 
-    let mut best_by_hap: HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)> =
-        HashMap::new();
+    let mut best_by_hap: HaplotypePaths = HashMap::new();
 
     for hap in 0..haplotype_number {
         let mut dp: HashMap<String, PathState> = HashMap::new();
@@ -1104,7 +1129,7 @@ pub fn find_best_haplotype_paths_dp(
                         if let Some(extended) = extend_path_state(node_info, prev, node) {
                             if best
                                 .as_ref()
-                                .map_or(true, |b| path_state_better(&extended, b))
+                                .is_none_or(|b| path_state_better(&extended, b))
                             {
                                 best = Some(extended);
                             }
@@ -1141,7 +1166,7 @@ pub fn find_best_haplotype_paths_dp(
             }
             if hap_best
                 .as_ref()
-                .map_or(true, |b| path_state_better(state, b))
+                .is_none_or(|b| path_state_better(state, b))
             {
                 hap_best = Some(state.clone());
             }
@@ -1159,21 +1184,25 @@ pub fn find_best_haplotype_paths_dp(
                     read_names.extend(info.read_names_set.iter().cloned());
                 }
             }
-            best_by_hap.insert(hap, (state.path, sequence, read_names, state.supports, span));
+            best_by_hap.insert(
+                hap,
+                (state.path, sequence, read_names, state.supports, span),
+            );
         }
     }
 
     best_by_hap
 }
 
+#[cfg(test)]
 pub fn find_full_range_haplotypes(
     node_info: &HashMap<String, NodeInfo>,
-    all_sequences: &HashMap<usize, Vec<(Vec<String>, String, HashSet<String>)>>,
-) -> HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)> {
+    all_sequences: &HashMap<usize, Vec<PathSequence>>,
+) -> HaplotypePaths {
     let mut best_paths = HashMap::new();
     for (hap_index, path_list) in all_sequences.iter() {
         let mut full_sequences = Vec::new();
-        for (index, (path, sequence, supported_reads)) in path_list.iter().enumerate() {
+        for (path, sequence, supported_reads) in path_list.iter() {
             let (start, end) =
                 eval::find_alignment_intervals(path.iter().map(|x| x.as_str()).collect::<Vec<_>>())
                     .unwrap();
@@ -1200,9 +1229,7 @@ pub fn find_full_range_haplotypes(
     best_paths
 }
 
-pub fn find_parallele_nodes_from_nodelist(
-    nodelist: &Vec<String>,
-) -> HashMap<String, HashSet<String>> {
+pub fn find_parallele_nodes_from_nodelist(nodelist: &[String]) -> HashMap<String, HashSet<String>> {
     let mut interval_node = HashMap::new();
     for node in nodelist {
         let interval = node.split(".").collect::<Vec<_>>()[1];
@@ -1329,7 +1356,7 @@ pub fn find_node_haplotype(
 ) {
     if hap_number == 1 {
         let node_haplotype = find_most_supported_path(node_info);
-        return (HashMap::new(), node_haplotype);
+        (HashMap::new(), node_haplotype)
     } else if hap_number == 2 {
         let heterozygous_nodes = identify_heterozygous_nodes(node_info, hap_number);
         info!("heterozygous_nodes: {:?}", heterozygous_nodes.len());
@@ -1344,7 +1371,7 @@ pub fn find_node_haplotype(
         info!("total reads: {:?}", total_reads.len());
         if haplotype_reads.is_empty() {
             let node_haplotype = find_most_supported_path(node_info);
-            return (haplotype_reads, node_haplotype);
+            (haplotype_reads, node_haplotype)
         } else {
             let mut haplotype_nodes = HashMap::new();
             let read_to_nodes = assign_node_to_reads(node_info);
@@ -1363,7 +1390,7 @@ pub fn find_node_haplotype(
 
             let node_haplotype = assign_haplotype_to_nodes(&filtered_haplotype_nodes);
 
-            return (haplotype_reads, node_haplotype);
+            (haplotype_reads, node_haplotype)
         }
     } else {
         warn!("Unsupported hap_number: {}", hap_number);
@@ -1436,7 +1463,7 @@ pub fn mapping_to_reference_coordinates(cigar: &str, ref_start: usize) -> HashMa
 
 fn write_methyl_bed(
     methyl_info: &HashMap<(usize, usize), (f32, usize)>,
-    output_prefix: &PathBuf,
+    output_prefix: &Path,
     haplotype_index: usize,
     chromosome: &str,
 ) -> std::io::Result<()> {
@@ -1498,10 +1525,10 @@ fn write_methyl_bed(
 
 pub fn call_methylation(
     node_info: &HashMap<String, NodeInfo>,
-    all_paths: HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
-    output_prefix: &PathBuf,
+    all_paths: HaplotypePaths,
+    output_prefix: &Path,
 ) {
-    for (hap_index, (path, sequence, supported_reads, supports, span)) in all_paths.iter() {
+    for (hap_index, (path, _, _, _, _)) in all_paths.iter() {
         let mut methyl_info_dict = HashMap::new();
         let mut spos = 0;
         let chromosome = path[0].split(".").collect::<Vec<_>>()[1]
@@ -1535,12 +1562,8 @@ pub fn call_methylation(
 pub fn start(
     graph_filename: &PathBuf,
     haplotype_number: usize,
-    output_prefix: &PathBuf,
-) -> AnyhowResult<(
-    HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
-    HashMap<String, NodeInfo>,
-    HashMap<String, Vec<String>>,
-)> {
+    output_prefix: &Path,
+) -> AnyhowResult<Assembly> {
     let (node_info, edge_info) = load_graph(graph_filename).unwrap();
 
     let (_haplotype_reads, node_haplotype) = find_node_haplotype(&node_info, haplotype_number);
@@ -1569,7 +1592,7 @@ mod path_dp_tests {
     };
     use std::collections::{HashMap, HashSet};
 
-    fn test_node(id: &str, seq: &str, reads: &str, support: usize) -> NodeInfo {
+    fn test_node(_id: &str, seq: &str, reads: &str, support: usize) -> NodeInfo {
         NodeInfo {
             seq: seq.to_string(),
             cigar: format!("{}M", seq.len()),

@@ -1,5 +1,4 @@
 use anyhow::Result;
-use bio::io::fasta::Reader as FastaReader;
 use clap::{Args, Parser, Subcommand};
 use log::{info, warn};
 use rayon::prelude::*;
@@ -314,8 +313,7 @@ fn run_haplograph_segment_depth(
         let (node_info, _edge_info) = asm::load_graph(&graph_gfa)?;
         if graph_is_complex(&node_info) {
             let sub_size = (end.saturating_sub(start) / 2).max(ADAPTIVE_MIN_SIZE);
-            let sub_chunks =
-                merge::plan_locus_chunks(chromosome, start, end, sub_size)?;
+            let sub_chunks = merge::plan_locus_chunks(chromosome, start, end, sub_size)?;
             if sub_chunks.len() > 1 {
                 info!(
                     "Adaptive subdivide {chromosome}:{start}-{end} (depth {depth}, {} nodes) into {} sub-chunks",
@@ -410,7 +408,9 @@ fn concat_region_vcfs(kind: &str, region_prefixes: &[String], output_prefix: &st
     cmd.args(&inputs);
     match cmd.status() {
         Ok(s) if s.success() => {
-            let _ = Command::new("bcftools").args(["index", "-t", &out]).status();
+            let _ = Command::new("bcftools")
+                .args(["index", "-t", &out])
+                .status();
             info!(
                 "Wrote genome-wide {kind} VCF: {out} ({} regions)",
                 inputs.len()
@@ -872,20 +872,34 @@ fn main() -> Result<()> {
                 // large-locus run and discard every other chunk. A failed chunk
                 // simply produces no segment files; the merge falls back to
                 // reference for it and lists it in the completeness report.
-                let process_locus = |output_index: usize, locus: &(String, usize, usize)| -> usize {
+                let process_locus = |output_index: usize,
+                                     locus: &(String, usize, usize)|
+                 -> usize {
                     info!("Interval: {}:{}-{}", locus.0, locus.1, locus.2);
                     let segment_prefix = format!("{}_{}", output_prefix, output_index);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_haplograph_segment(&run_config, &locus.0, locus.1, locus.2, &segment_prefix)
+                        run_haplograph_segment(
+                            &run_config,
+                            &locus.0,
+                            locus.1,
+                            locus.2,
+                            &segment_prefix,
+                        )
                     }));
                     match outcome {
                         Ok(Ok(())) => 0,
                         Ok(Err(err)) => {
-                            warn!("Sub-locus {}:{}-{} failed: {err:#}", locus.0, locus.1, locus.2);
+                            warn!(
+                                "Sub-locus {}:{}-{} failed: {err:#}",
+                                locus.0, locus.1, locus.2
+                            );
                             1
                         }
                         Err(_) => {
-                            warn!("Sub-locus {}:{}-{} panicked; skipping", locus.0, locus.1, locus.2);
+                            warn!(
+                                "Sub-locus {}:{}-{} panicked; skipping",
+                                locus.0, locus.1, locus.2
+                            );
                             1
                         }
                     }
@@ -1290,8 +1304,10 @@ fn main() -> Result<()> {
             info!("Input BAM: {}", alignment_bam);
             info!("Regions from BED: {}", bed_file);
             info!("Output prefix: {}", output_prefix);
-            info!("Chunk size: {} (adaptive={})", maximal_locus_size, adaptive_chunking);
-
+            info!(
+                "Chunk size: {} (adaptive={})",
+                maximal_locus_size, adaptive_chunking
+            );
 
             let bed_list = util::import_bed(&bed_file);
             if bed_list.is_empty() {
@@ -1358,7 +1374,8 @@ fn main() -> Result<()> {
                 size: usize,
             }
             let mut regions: Vec<RegionInfo> = Vec::new();
-            let mut jobs: Vec<(Arc<HaplographRunConfig>, String, usize, usize, String)> = Vec::new();
+            let mut jobs: Vec<(Arc<HaplographRunConfig>, String, usize, usize, String)> =
+                Vec::new();
             for (region_idx, (chrom, start, end)) in bed_list.iter().enumerate() {
                 let region_len = end.saturating_sub(*start);
                 if region_len == 0 {
@@ -1472,8 +1489,7 @@ fn main() -> Result<()> {
             // Genome-wide gather in genomic order.
             let mut ordered = regions.iter().collect::<Vec<_>>();
             ordered.sort_by(|a, b| a.chrom.cmp(&b.chrom).then(a.start.cmp(&b.start)));
-            let region_prefixes: Vec<String> =
-                ordered.iter().map(|r| r.prefix.clone()).collect();
+            let region_prefixes: Vec<String> = ordered.iter().map(|r| r.prefix.clone()).collect();
             concat_region_vcfs("germline", &region_prefixes, &output_prefix)?;
             concat_region_vcfs("somatic", &region_prefixes, &output_prefix)?;
             info!("Whole-genome Haplograph analysis complete");

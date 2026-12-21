@@ -12,7 +12,7 @@ use std::path::PathBuf;
 // outside the scope of a lint cleanup.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
-    bam_path: &String,
+    bam_path: &str,
     windows: &Vec<(String, usize, usize)>,
     reference_fa: &[fastq::Record],
     sampleid: &String,

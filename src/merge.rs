@@ -16,8 +16,7 @@ use std::path::{Path, PathBuf};
 const MIN_PHASE_SUPPORT: usize = 2;
 
 #[derive(Debug, Clone)]
-// `hap_index` and `read_names` are filled from the FASTA header but not read on this branch;
-// kept because in-flight work (hs_haplopan_dosage_fix) still constructs these with them.
+// `hap_index` and `read_names` are parsed from the FASTA header but nothing reads them yet.
 struct ParsedHaplotype {
     #[allow(dead_code)]
     hap_index: usize,
@@ -32,7 +31,7 @@ struct ParsedHaplotype {
 
 #[derive(Debug, Clone)]
 struct Segment {
-    // Not read on this branch; kept because in-flight work (hs_haplopan_dosage_fix) sets it.
+    // Set from the chunk order but nothing reads it yet.
     #[allow(dead_code)]
     index: usize,
     prefix: String,
@@ -138,15 +137,6 @@ fn path_read_names(node_info: &HashMap<String, asm::NodeInfo>, path: &[String]) 
     reads
 }
 
-fn node_overlaps_interval(node_id: &str, overlap_start: usize, overlap_end: usize) -> bool {
-    let locus = match node_id.split('.').nth(1) {
-        Some(value) => value,
-        None => return false,
-    };
-    let (_, node_start, node_end) = util::split_locus(locus.to_string());
-    node_start < overlap_end && node_end > overlap_start
-}
-
 /// The read→haplotype partition the sub-locus assembly produced: for each
 /// haplotype, the reads on nodes UNIQUE to its path (heterozygous, allele-specific).
 ///
@@ -163,7 +153,12 @@ fn discriminative_hap_reads(
     // Nodes each haplotype traverses across the whole sub-locus.
     let per_hap_nodes: HashMap<usize, HashSet<String>> = haplotypes
         .iter()
-        .map(|(hap, parsed)| (*hap, parsed.path.iter().cloned().collect::<HashSet<String>>()))
+        .map(|(hap, parsed)| {
+            (
+                *hap,
+                parsed.path.iter().cloned().collect::<HashSet<String>>(),
+            )
+        })
         .collect();
 
     let mut out = HashMap::new();
@@ -427,6 +422,7 @@ fn ref_coord_to_asm_offset(hap: &ParsedHaplotype, ref_pos: usize) -> usize {
     ((ref_pos - hap.ref_start) * hap.sequence.len()) / ref_span
 }
 
+#[cfg(test)]
 fn stitch_haplotype_pair(
     left: &ParsedHaplotype,
     right: &ParsedHaplotype,
@@ -554,7 +550,12 @@ fn stitch_fasta(
         let mut tracked_ref_end = locus_start;
 
         if merge_chunks[0].ref_start > locus_start {
-            append_reference_gap(&mut buffer, full_ref, locus_start, merge_chunks[0].ref_start);
+            append_reference_gap(
+                &mut buffer,
+                full_ref,
+                locus_start,
+                merge_chunks[0].ref_start,
+            );
         }
 
         for (chunk_idx, chunk) in merge_chunks.iter().enumerate() {
@@ -783,8 +784,7 @@ fn merge_vcf_files(
     let template_has_sample = template_reader
         .header()
         .samples()
-        .iter()
-        .any(|s| *s == sample_id.as_bytes());
+        .contains(&sample_id.as_bytes());
     let mut header = bcf::Header::from_template(template_reader.header());
     if !template_has_sample {
         header.push_sample(sample_id.as_bytes());
@@ -1140,8 +1140,7 @@ mod tests {
         // the assembler's real header format must recover the node path via
         // `id + desc` — otherwise boundary phasing sees an empty path.
         use std::io::Write as _;
-        let fpath =
-            std::env::temp_dir().join("haplograph_merge_header_roundtrip_test.fasta");
+        let fpath = std::env::temp_dir().join("haplograph_merge_header_roundtrip_test.fasta");
         {
             let mut f = File::create(&fpath).unwrap();
             writeln!(
@@ -1311,40 +1310,41 @@ mod tests {
         // Two sub-loci that ABUT at ref 200 (zero overlap). A read crossing the
         // junction lands in left's right-edge node (100-200) and right's left-edge
         // node (200-300) under the same name, linking the phase with no overlap.
-        let seg = |prefix: &str, s: usize, e: usize, node0: &str, node1: &str, r0: &str, r1: &str| {
-            Segment {
-                index: 0,
-                prefix: prefix.to_string(),
-                ref_start: s,
-                ref_end: e,
-                haplotypes: HashMap::from([
-                    (
-                        0,
-                        ParsedHaplotype {
-                            hap_index: 0,
-                            chromosome: "chr1".to_string(),
-                            ref_start: s,
-                            ref_end: e,
-                            sequence: String::new(),
-                            path: vec![node0.to_string()],
-                            read_names: asm::parse_read_names(r0),
-                        },
-                    ),
-                    (
-                        1,
-                        ParsedHaplotype {
-                            hap_index: 1,
-                            chromosome: "chr1".to_string(),
-                            ref_start: s,
-                            ref_end: e,
-                            sequence: String::new(),
-                            path: vec![node1.to_string()],
-                            read_names: asm::parse_read_names(r1),
-                        },
-                    ),
-                ]),
-            }
-        };
+        let seg =
+            |prefix: &str, s: usize, e: usize, node0: &str, node1: &str, r0: &str, r1: &str| {
+                Segment {
+                    index: 0,
+                    prefix: prefix.to_string(),
+                    ref_start: s,
+                    ref_end: e,
+                    haplotypes: HashMap::from([
+                        (
+                            0,
+                            ParsedHaplotype {
+                                hap_index: 0,
+                                chromosome: "chr1".to_string(),
+                                ref_start: s,
+                                ref_end: e,
+                                sequence: String::new(),
+                                path: vec![node0.to_string()],
+                                read_names: asm::parse_read_names(r0),
+                            },
+                        ),
+                        (
+                            1,
+                            ParsedHaplotype {
+                                hap_index: 1,
+                                chromosome: "chr1".to_string(),
+                                ref_start: s,
+                                ref_end: e,
+                                sequence: String::new(),
+                                path: vec![node1.to_string()],
+                                read_names: asm::parse_read_names(r1),
+                            },
+                        ),
+                    ]),
+                }
+            };
         let node = |id: &str, reads: &str| {
             (
                 id.to_string(),
@@ -1361,16 +1361,40 @@ mod tests {
         };
 
         // Crossing reads rA,rB belong to LEFT hap0 and RIGHT hap1 → expect a flip.
-        let left = seg("left", 0, 200, "H.chr1:100-200.0", "H.chr1:100-200.1", "rA,rB", "rC");
-        let right = seg("right", 200, 400, "H.chr1:200-300.0", "H.chr1:200-300.1", "rZ", "rA,rB");
-        let left_gfa =
-            HashMap::from([node("H.chr1:100-200.0", "rA,rB"), node("H.chr1:100-200.1", "rC")]);
-        let right_gfa =
-            HashMap::from([node("H.chr1:200-300.0", "rZ"), node("H.chr1:200-300.1", "rA,rB")]);
+        let left = seg(
+            "left",
+            0,
+            200,
+            "H.chr1:100-200.0",
+            "H.chr1:100-200.1",
+            "rA,rB",
+            "rC",
+        );
+        let right = seg(
+            "right",
+            200,
+            400,
+            "H.chr1:200-300.0",
+            "H.chr1:200-300.1",
+            "rZ",
+            "rA,rB",
+        );
+        let left_gfa = HashMap::from([
+            node("H.chr1:100-200.0", "rA,rB"),
+            node("H.chr1:100-200.1", "rC"),
+        ]);
+        let right_gfa = HashMap::from([
+            node("H.chr1:200-300.0", "rZ"),
+            node("H.chr1:200-300.1", "rA,rB"),
+        ]);
 
         let mapping =
             match_haplotypes_by_shared_reads(&left, &right, &left_gfa, &right_gfa, 2).unwrap();
-        assert_eq!(mapping, vec![1, 0], "boundary-spanning reads must link phase at zero overlap");
+        assert_eq!(
+            mapping,
+            vec![1, 0],
+            "boundary-spanning reads must link phase at zero overlap"
+        );
     }
 
     #[test]
@@ -1500,8 +1524,20 @@ mod tests {
         };
 
         // Only one read (r1) is shared, and it points toward a flip.
-        let left = make_seg("left", "H.chr1:1500-1600.0", "H.chr1:1500-1600.1", "r1", "r3");
-        let right = make_seg("right", "H.chr1:1500-1600.0", "H.chr1:1500-1600.1", "r9", "r1");
+        let left = make_seg(
+            "left",
+            "H.chr1:1500-1600.0",
+            "H.chr1:1500-1600.1",
+            "r1",
+            "r3",
+        );
+        let right = make_seg(
+            "right",
+            "H.chr1:1500-1600.0",
+            "H.chr1:1500-1600.1",
+            "r9",
+            "r1",
+        );
         let left_gfa = HashMap::from([
             node_info("H.chr1:1500-1600.0", "r1"),
             node_info("H.chr1:1500-1600.1", "r3"),
@@ -1511,8 +1547,13 @@ mod tests {
             node_info("H.chr1:1500-1600.1", "r1"),
         ]);
 
-        let mapping = match_haplotypes_by_shared_reads(&left, &right, &left_gfa, &right_gfa, 2).unwrap();
-        assert_eq!(mapping, vec![0, 1], "one shared read must not flip the phase");
+        let mapping =
+            match_haplotypes_by_shared_reads(&left, &right, &left_gfa, &right_gfa, 2).unwrap();
+        assert_eq!(
+            mapping,
+            vec![0, 1],
+            "one shared read must not flip the phase"
+        );
     }
 
     #[test]
@@ -1644,7 +1685,8 @@ mod tests {
             ),
         ]);
 
-        let mapping = match_haplotypes_by_shared_reads(&left, &right, &left_gfa, &right_gfa, 2).unwrap();
+        let mapping =
+            match_haplotypes_by_shared_reads(&left, &right, &left_gfa, &right_gfa, 2).unwrap();
         assert_eq!(mapping, vec![1, 0]);
     }
 }

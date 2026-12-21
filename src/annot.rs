@@ -481,9 +481,9 @@ fn transcript_exons(rows: &[AnnotRow], feature: &str) -> Vec<Transcript> {
         let mut g = groups.remove(&key).unwrap();
         let strand = g[0].strand.clone();
         if strand == "-" {
-            g.sort_by(|a, b| b.spos.cmp(&a.spos));
+            g.sort_by_key(|x| std::cmp::Reverse(x.spos));
         } else {
-            g.sort_by(|a, b| a.spos.cmp(&b.spos));
+            g.sort_by_key(|x| x.spos);
         }
         let numbers = g
             .iter()
