@@ -701,9 +701,6 @@ fn main() -> Result<()> {
             let tmp_fasta_path = PathBuf::from(format!("{}.tmp.ref.fasta", output_prefix));
 
             let reference_seqs = util::get_all_ref_seq(&tmp_fasta_path.display().to_string());
-
-
-
         }
 
         Commands::DevTools(dev_tools_cmd) => {
