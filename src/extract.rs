@@ -52,11 +52,19 @@ pub struct IntervalQueryBounds {
     pub window_end_align: HashMap<String, String>,
 }
 
+/// Reads extracted for one window: `(read coordinates, read qualities, read sequences,
+/// read strands, read methylation)`, each keyed by read name.
+pub type ReadExtraction = (
+    HashMap<String, (u64, u64)>,
+    HashMap<String, Vec<u8>>,
+    HashMap<String, Vec<u8>>,
+    HashMap<String, String>,
+    intervals::ReadMethyl,
+);
+
 /// One BAM fetch + pileup pass for an entire sub-locus; windows slice into this cache.
 pub struct LocusPrefetch {
     pub chromosome: String,
-    pub region_start: u64,
-    pub region_end: u64,
     pub sampleid: String,
     records: Vec<BamRecord>,
     window_bounds: Vec<IntervalQueryBounds>,
@@ -64,7 +72,6 @@ pub struct LocusPrefetch {
 
 struct BoundsBuilder {
     window_start: u64,
-    window_end: u64,
     per_align_start: HashMap<String, usize>,
     per_align_end: HashMap<String, usize>,
     seen_in_window: HashSet<String>,
@@ -73,10 +80,9 @@ struct BoundsBuilder {
 }
 
 impl BoundsBuilder {
-    fn new(window_start: u64, window_end: u64) -> Self {
+    fn new(window_start: u64) -> Self {
         Self {
             window_start,
-            window_end,
             per_align_start: HashMap::new(),
             per_align_end: HashMap::new(),
             seen_in_window: HashSet::new(),
@@ -139,7 +145,7 @@ fn record_overlaps_interval(record: &BamRecord, start: u64, end: u64) -> bool {
 pub fn build_locus_prefetch(
     bam: &mut IndexedReader,
     windows: &[(String, usize, usize)],
-    sampleid: &String,
+    sampleid: &str,
     primary_only: bool,
 ) -> AnyhowResult<LocusPrefetch> {
     anyhow::ensure!(
@@ -163,7 +169,7 @@ pub fn build_locus_prefetch(
 
     let mut builders: Vec<BoundsBuilder> = windows
         .iter()
-        .map(|(_, ws, we)| BoundsBuilder::new(*ws as u64, *we as u64))
+        .map(|(_, ws, _)| BoundsBuilder::new(*ws as u64))
         .collect();
 
     bam.fetch((chromosome.as_bytes(), region_start, region_end))?;
@@ -205,9 +211,7 @@ pub fn build_locus_prefetch(
 
     Ok(LocusPrefetch {
         chromosome,
-        region_start,
-        region_end,
-        sampleid: sampleid.clone(),
+        sampleid: sampleid.to_string(),
         records,
         window_bounds,
     })
@@ -219,13 +223,7 @@ pub fn extract_window_coordinates_from_prefetch(
     window_index: usize,
     window_start: u64,
     window_end: u64,
-) -> AnyhowResult<(
-    HashMap<String, (u64, u64)>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, String>,
-    HashMap<String, HashMap<usize, f32>>,
-)> {
+) -> AnyhowResult<ReadExtraction> {
     let bounds = prefetch
         .window_bounds
         .get(window_index)
@@ -381,7 +379,7 @@ pub fn record_interval_query_bounds_range(
     start: u64,
     end: u64,
 ) -> AnyhowResult<IntervalQueryBounds> {
-    let mut builder = BoundsBuilder::new(start, end);
+    let mut builder = BoundsBuilder::new(start);
 
     for p in bam.pileup() {
         let pileup = p?;
@@ -487,13 +485,7 @@ pub fn extract_haplotypes_coordinates_from_bam(
     end: u64,
     sampleid: &String,
     primary_only: bool,
-) -> AnyhowResult<(
-    HashMap<String, (u64, u64)>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, String>,
-    HashMap<String, HashMap<usize, f32>>,
-)> {
+) -> AnyhowResult<ReadExtraction> {
     let pb = ProgressBar::new_spinner();
     pb.set_style(
         ProgressStyle::default_spinner()
@@ -591,6 +583,9 @@ pub fn extract_haplotypes_coordinates_from_bam(
     ))
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     bam: &mut IndexedReader,
     chromosome: &str,
@@ -633,14 +628,14 @@ pub fn start(
                 let end = start + chars_per_line;
                 writeln!(file, "{}", &r_seq[start..end])?;
             }
-            if seq_len % chars_per_line != 0 {
+            if !seq_len.is_multiple_of(chars_per_line) {
                 writeln!(file, "{}", &r_seq[full_lines * chars_per_line..])?;
             }
         }
     } else {
         let reads = extract_haplotypes_from_bam(
             bam,
-            &chromosome,
+            chromosome,
             start as u64,
             end as u64,
             &sampleid,

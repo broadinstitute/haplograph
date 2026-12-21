@@ -19,7 +19,7 @@ pub fn find_alignment_intervals(interval_list: Vec<&str>) -> AnyhowResult<(usize
     let mut right_bound = usize::MIN;
     for interval in interval_list.iter() {
         let interval_ = interval.split(".").collect::<Vec<_>>()[1];
-        let (chromosome, start, end) = util::split_locus(interval_.to_string());
+        let (_, start, end) = util::split_locus(interval_.to_string());
         left_bound = left_bound.min(start);
         right_bound = right_bound.max(end);
     }
@@ -184,8 +184,7 @@ pub fn start(
     if as_genotyper {
         writeln!(
             file,
-            "{} {} {} {} {} {}",
-            "Truth_id", "Truth_allele", "Query_id", "QV_score", "Edit_distance", "Alignment_length"
+            "Truth_id Truth_allele Query_id QV_score Edit_distance Alignment_length"
         )?;
         let seq_info = load_pangenome_description(truth_fasta)?;
         for (i, j, score, editdistance, alignment_length) in optimal_sequence_pairs.iter() {
@@ -209,8 +208,7 @@ pub fn start(
     } else {
         writeln!(
             file,
-            "{} {} {} {} {}",
-            "Truth_id", "Query_id", "QV_score", "Edit_distance", "Alignment_length"
+            "Truth_id Query_id QV_score Edit_distance Alignment_length"
         )?;
         for (i, j, score, editdistance, alignment_length) in optimal_sequence_pairs.iter() {
             writeln!(
