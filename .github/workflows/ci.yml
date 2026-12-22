@@ -102,6 +102,9 @@ jobs:
       - name: Build project
         run: cargo build --release
 
+      - name: Run Rust regression tests
+        run: cargo test --release --locked
+
       - name: Test evaluate command (if truth data available)
         run: |
           if [ -f "test/HG002_HLA-A.all.fa" ] && [ -f "test/HG002_HLA_query.fasta" ]; then

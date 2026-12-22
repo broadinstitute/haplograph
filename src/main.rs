@@ -374,50 +374,42 @@ fn adaptive_locus_size(region_len: usize, requested: usize, adaptive: bool) -> u
     by_target.clamp(MIN_CHUNK, requested)
 }
 
-/// Genome-wide gather: index each per-region VCF and `bcftools concat` them into
-/// a single sorted output. Failures (e.g. bcftools missing) are logged, not
-/// fatal — the per-region VCFs remain usable.
+/// Require every region and a readable, indexed genome-wide VCF.
 fn concat_region_vcfs(kind: &str, region_prefixes: &[String], output_prefix: &str) -> Result<()> {
+    use anyhow::{ensure, Context};
     use std::process::Command;
 
-    let inputs: Vec<String> = region_prefixes
-        .iter()
-        .map(|p| format!("{p}.{kind}.vcf.gz"))
-        .filter(|f| std::path::Path::new(f).exists())
-        .collect();
-    if inputs.is_empty() {
-        warn!("No {kind} VCFs found to concatenate");
-        return Ok(());
-    }
-
-    for f in &inputs {
-        let ok = Command::new("bcftools")
-            .args(["index", "-f", "-t", f])
+    fn run(cmd: &mut Command) -> Result<()> {
+        let status = cmd
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            warn!("bcftools index failed for {f}; skipping genome-wide {kind} concat");
-            return Ok(());
-        }
+            .with_context(|| format!("Could not run {cmd:?}"))?;
+        ensure!(status.success(), "{cmd:?} failed with {status}");
+        Ok(())
     }
 
+    fn index(path: &str) -> Result<()> {
+        ensure!(std::fs::metadata(path)?.len() > 0, "Empty VCF: {path}");
+        run(Command::new("bcftools").args(["index", "-f", "-t", path]))?;
+        let tbi = format!("{path}.tbi");
+        ensure!(std::fs::metadata(&tbi)?.len() > 0, "Empty index: {tbi}");
+        Ok(())
+    }
+
+    ensure!(
+        !region_prefixes.is_empty(),
+        "No regions to gather for {kind}"
+    );
     let out = format!("{output_prefix}.{kind}.vcf.gz");
     let mut cmd = Command::new("bcftools");
     cmd.args(["concat", "-a", "-Oz", "-o", &out]);
-    cmd.args(&inputs);
-    match cmd.status() {
-        Ok(s) if s.success() => {
-            let _ = Command::new("bcftools")
-                .args(["index", "-t", &out])
-                .status();
-            info!(
-                "Wrote genome-wide {kind} VCF: {out} ({} regions)",
-                inputs.len()
-            );
-        }
-        _ => warn!("bcftools concat failed for {kind}; per-region {kind} VCFs are still available"),
+    for prefix in region_prefixes {
+        let input = format!("{prefix}.{kind}.vcf.gz");
+        index(&input).with_context(|| format!("Cannot index region VCF {input}"))?;
+        cmd.arg(input);
     }
+    run(&mut cmd)?;
+    index(&out).with_context(|| format!("Cannot index genome-wide VCF {out}"))?;
+    info!("Wrote genome-wide {kind} VCF: {out}");
     Ok(())
 }
 
@@ -1464,10 +1456,8 @@ fn main() -> Result<()> {
                 warn!("{failed}/{} chunks failed (see logs above)", jobs.len());
             }
 
-            // Stitch each region (in parallel across regions). A merge panic in
-            // one region must not abort the whole genome, mirroring the
-            // chunk-level containment above.
-            regions.par_iter().for_each(|region| {
+            // Never gather stale files from a failed region, even on a rerun.
+            regions.par_iter().try_for_each(|region| -> Result<()> {
                 let locus_str = format!("{}:{}-{}", region.chrom, region.start, region.end);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     merge::start(
@@ -1480,11 +1470,12 @@ fn main() -> Result<()> {
                     )
                 }));
                 match outcome {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => warn!("Merge failed for region {locus_str}: {err}"),
-                    Err(_) => warn!("Merge panicked for region {locus_str}; skipping"),
+                    Ok(result) => result.map_err(|err| {
+                        anyhow::anyhow!("Merge failed for region {locus_str}: {err:#}")
+                    }),
+                    Err(_) => anyhow::bail!("Merge panicked for region {locus_str}"),
                 }
-            });
+            })?;
 
             // Genome-wide gather in genomic order.
             let mut ordered = regions.iter().collect::<Vec<_>>();
@@ -1495,5 +1486,54 @@ fn main() -> Result<()> {
             info!("Whole-genome Haplograph analysis complete");
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gather_regression {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_or_invalid_regions() {
+        let dir = std::env::temp_dir().join(format!("gather_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("region").display().to_string();
+        let out = dir.join("out").display().to_string();
+        let gather = || concat_region_vcfs("germline", std::slice::from_ref(&prefix), &out);
+        assert!(gather().is_err());
+        std::fs::write(dir.join("region.germline.vcf.gz"), b"invalid").unwrap();
+        assert!(gather().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn gather_with_bcftools() -> Result<()> {
+    use std::io::Write;
+    if std::process::Command::new("bcftools")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("Skipping bcftools integration test: executable unavailable");
+        return Ok(());
+    }
+    let dir = std::env::temp_dir().join(format!("vcf_concat_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let prefix = dir.join("region").display().to_string();
+    let inputs = [prefix];
+    let mut writer = rust_htslib::bgzf::Writer::from_path(dir.join("region.germline.vcf.gz"))?;
+    writeln!(writer, "##fileformat=VCFv4.2")?;
+    writeln!(writer, "##contig=<ID=chr1,length=1000>")?;
+    writeln!(writer, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")?;
+    writeln!(writer, "chr1\t2\t.\tA\tC\t60\tPASS\t.")?;
+    drop(writer);
+    let gather = |name| concat_region_vcfs("germline", &inputs, dir.join(name).to_str().unwrap());
+    assert!(gather("missing/out").is_err());
+    std::fs::create_dir(dir.join("blocked.germline.vcf.gz.tbi"))?;
+    assert!(gather("blocked").is_err());
+    gather("out")?;
+    rust_htslib::bcf::IndexedReader::from_path(dir.join("out.germline.vcf.gz"))?;
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

@@ -6,7 +6,7 @@ use log::{info, warn};
 use rayon::prelude::*;
 use rust_htslib::bam::record::{Aux, Cigar, Record};
 use rust_htslib::bam::Read as BamRead;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -209,6 +209,9 @@ pub fn format_fastq_entry(read_id: &str, entry: &ReadEntry) -> String {
     )
 }
 
+// Order by template and mate so minimap2 sees interleaved pairs in short-read mode.
+type ReadKey = (String, u16);
+
 /// Collect the reads overlapping `locus` (one entry per read, primary preferred) and
 /// the sample's counts for k-mers that occur in the panel.
 #[allow(clippy::type_complexity)]
@@ -217,7 +220,7 @@ pub fn count_kmer_from_read(
     read_path: &Path,
     locus: &str,
     rollingkmer_list: &[usize],
-) -> Result<(HashMap<u64, i32>, HashMap<String, ReadEntry>)> {
+) -> Result<(HashMap<u64, i32>, BTreeMap<ReadKey, ReadEntry>)> {
     let read_path_str = read_path.display().to_string();
     if !read_path_str.ends_with(".bam") {
         return Err(anyhow::anyhow!(
@@ -239,7 +242,7 @@ pub fn count_kmer_from_read(
         .ok_or_else(|| anyhow::anyhow!("Chromosome {} not found in BAM header", chromosome))?;
     bam.fetch((tid, start as i64, end as i64))?;
 
-    let mut entries: HashMap<String, ReadEntry> = HashMap::new();
+    let mut entries: HashMap<ReadKey, ReadEntry> = HashMap::new();
     let mut skipped = 0usize;
     for read in bam.records() {
         let record = read?;
@@ -248,6 +251,7 @@ pub fn count_kmer_from_read(
             continue;
         };
         let read_id = String::from_utf8_lossy(record.qname()).into_owned();
+        let read_id = (read_id, record.flags() & 0xc0); // SAM READ1 and READ2 bits
         let replace = match entries.get(&read_id) {
             None => true,
             Some(existing) => !existing.is_primary && entry.is_primary,
@@ -260,7 +264,7 @@ pub fn count_kmer_from_read(
         info!("Skipped {skipped} secondary/hard-clipped/empty records");
     }
 
-    let per_read: Vec<(String, ReadEntry, HashMap<u64, i32>)> = entries
+    let per_read: Vec<(ReadKey, ReadEntry, HashMap<u64, i32>)> = entries
         .into_par_iter()
         .map(|(id, entry)| {
             let mut kmers = count_kmer_rolling(&entry.seq, rollingkmer_list);
@@ -270,7 +274,7 @@ pub fn count_kmer_from_read(
         .collect();
 
     let mut read_kmer_dict: HashMap<u64, i32> = HashMap::new();
-    let mut read_seq_dict: HashMap<String, ReadEntry> = HashMap::new();
+    let mut read_seq_dict = BTreeMap::new();
     for (id, entry, kmers) in per_read {
         if kmers.is_empty() {
             continue;
@@ -584,6 +588,10 @@ pub fn start(
         read_seq_dict.len()
     );
 
+    anyhow::ensure!(
+        !read_kmer_dict.is_empty(),
+        "No informative panel k-mers at {locus}"
+    );
     info!("Calculating Best Haplotypes for {sample_id}");
     let selection = select_haplotypes(&read_kmer_dict, &pangenome.kmers, ploidy);
     info!(
@@ -632,7 +640,7 @@ pub fn start(
     let tmp_fastq_path = PathBuf::from(format!("{}.tmp.fastq", output_prefix));
     {
         let mut fq = std::io::BufWriter::new(File::create(&tmp_fastq_path)?);
-        for (read_id, entry) in read_seq_dict.iter() {
+        for ((read_id, _), entry) in &read_seq_dict {
             fq.write_all(format_fastq_entry(read_id, entry).as_bytes())?;
         }
     }
@@ -889,5 +897,57 @@ mod tests {
         let total_n: i32 = counts_n.values().sum();
         let total_full: i32 = counts_full.values().sum();
         assert!(total_n < total_full, "N should reduce k-mer count");
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    use rust_htslib::bam::{self, header::HeaderRecord, record::CigarString};
+
+    #[test]
+    fn paired_reads_and_unsupported_calls() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("haplopan_pair_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let bam = dir.join("reads.bam");
+        let panel = dir.join("panel.fa");
+        let prefix = dir.join("out");
+        let prefix = prefix.to_str().unwrap();
+        let mut header = bam::Header::new();
+        header.push_record(
+            HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 1000),
+        );
+        {
+            let mut writer = bam::Writer::from_path(&bam, &header, bam::Format::Bam)?;
+            for (pos, flags, seq) in [(10, 2113, b"CCCC"), (20, 65, b"AAAA"), (30, 129, b"CCCC")] {
+                let mut rec = Record::new();
+                rec.set(
+                    b"pair",
+                    Some(&CigarString(vec![Cigar::Match(4)])),
+                    seq,
+                    &[30; 4],
+                );
+                rec.set_tid(0);
+                rec.set_pos(pos);
+                rec.set_flags(flags);
+                writer.write(&rec)?;
+            }
+        }
+        bam::index::build(&bam, None, bam::index::Type::Bai, 1)?;
+        std::fs::write(&panel, ">a\nAAAA\n>b\nCCCC\n")?;
+        let pan = load_pangenome(&panel, &[4])?;
+        let (counts, reads) = count_kmer_from_read(&pan.kmers, &bam, "chr1:1-100", &[4])?;
+        assert_eq!(reads.len(), 2);
+        assert_eq!(counts, count_kmer_rolling(b"AAAANCCCC", &[4]));
+        std::fs::write(&panel, ">c\nACGT\n")?;
+        for locus in ["chr1:500-600", "chr1:1-100"] {
+            let err = start(&bam, &panel, locus, &[4], prefix, "sr", "sample", 2).unwrap_err();
+            assert!(err.to_string().contains("No informative"));
+            assert!(!dir.join("out.haplopan.tsv").exists());
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }
