@@ -1,0 +1,996 @@
+version 1.0
+
+workflow episignature_identification {
+    meta {
+        description: "Build a matched case/control cohort for a phecode, identify differentially methylated regions with MethBat v0.17.0 `signature`, then re-test each region adjusting for MethBat `deconvolve` cell-type fractions and demographic/batch covariates."
+    }
+
+    parameter_meta {
+        sample_manifest: "TSV/CSV with header. Columns: person_id, and either bam+bai (aligned HiFi BAM with MM/ML tags, ideally haplotagged) or cpg_combined (precomputed pb-CpG-tools *.combined.bed.gz). Defines the sample universe."
+        phecodex_table: "PheTK-style phecode table: person_id + one column per phecode with TRUE/FALSE (missing = excluded)."
+        meta_data: "AoU long-read covariates table (e.g. covariates.v7.csv.gz): research_id, age, inferred_sex, ancestry_pred_other, pb_meth_caller, PCs, QC flags. CSV/TSV, optionally gzipped."
+        phecode: "Phecode column to use as case/control status."
+        manifest_id_column: "ID column in sample_manifest."
+        pheno_id_column: "ID column in phecodex_table."
+        meta_id_column: "ID column in meta_data (research_id in the AoU covariates file)."
+        sex_column: "Sex used for strict (never relaxed) matching. inferred_sex (karyotype from reads) is preferred over self-reported sex_at_birth for methylation because X inactivation follows karyotype."
+        sex_values: "Comma-separated sex values to keep; others (e.g. X, XXY, blank) are dropped. Use 'Female,Male' with sex_at_birth."
+        batch_match_columns: "Comma-separated metadata columns matched exactly at every tier, like sex (e.g. pb_meth_caller: jasmine vs primrose 5mC calibration differs). Empty string to disable."
+        metadata_filters: "Semicolon-separated sample filters on meta_data: 'col=v1|v2' keeps rows whose value is listed, 'col!=v1|v2' drops them."
+        age_column: "Age column in meta_data. Ignored when dob_column is set."
+        dob_column: "Optional date-of-birth column; when set, age is computed at age_reference_date."
+        age_reference_date: "YYYY-MM-DD; required only with dob_column."
+        controls_per_case: "Number of matched controls drawn per case (without replacement)."
+        age_bin_years: "Width of age bins used for exact matching."
+        random_seed: "Seed for control sampling."
+        min_cases: "Fail early if fewer matched-eligible cases than this."
+        ref_fasta: "Optional reference FASTA; when given, pb-CpG-tools uses --modsites-mode reference so every sample reports the same CpG sites."
+        min_zscore: "Optional MethBat signature --min-zscore (default 5.0)."
+        min_delta: "Optional MethBat signature --min-delta, as a fraction in [0,1] (default 0.2)."
+        min_sample_frac: "Optional MethBat signature --min-sample-frac (default 0.8)."
+        min_cpgs: "Optional MethBat signature --min-cpgs (default 10)."
+        max_gap: "Optional MethBat signature --max-gap in bp (default 1000)."
+        atlas: "Optional cell-type atlas in MethBat format; default is the nanomix 39Bisulfite atlas bundled in the docker image."
+        deconvolve_min_active: "Optional MethBat deconvolve --min-active (default 0.05)."
+        adjust_covariates: "Comma-separated meta_data columns added to the per-region model (numeric columns used as-is, others one-hot encoded). Cell-type fractions are always added."
+        min_celltype_fraction: "Cell types with cohort-mean fraction below this are not used as covariates."
+    }
+
+    input {
+        File sample_manifest
+        File phecodex_table
+        File meta_data
+        String phecode
+
+        # cohort construction
+        Int controls_per_case = 1
+        Int age_bin_years = 10
+        Int random_seed = 42
+        Int min_cases = 10
+        String manifest_id_column = "person_id"
+        String pheno_id_column = "person_id"
+        String meta_id_column = "research_id"
+        String sex_column = "inferred_sex"
+        String sex_values = "XX,XY"
+        String batch_match_columns = "pb_meth_caller"
+        String metadata_filters = "has_methylation=True;withdrawn=False;unavailable=False;technology=PacBio;pb_meth_caller!=mixed"
+        String ancestry_column = "ancestry_pred_other"
+        String age_column = "age"
+        String? dob_column
+        String? age_reference_date
+
+        # pb-CpG-tools
+        File? ref_fasta
+        File? ref_fasta_fai
+        Int pileup_threads = 8
+        Int pileup_memory_gb = 32
+        Int? pileup_min_mapq
+        Int? pileup_min_coverage
+
+        # methbat signature (v0.17.0)
+        Int signature_threads = 16
+        Int? signature_memory_gb
+        Float? min_zscore
+        Float? min_delta
+        Float? min_sample_frac
+        Int? min_cpgs
+        Int? max_gap
+
+        # methbat deconvolve + covariate-adjusted region test
+        File? atlas
+        Float? deconvolve_min_active
+        String adjust_covariates = "age,inferred_sex,pb_meth_caller,PC1,PC2,PC3,PC4,PC5"
+        Float min_celltype_fraction = 0.01
+
+        Int preemptible = 1
+        String methbat_docker = "us.gcr.io/broad-dsp-lrma/hangsuunc/methbat:v0.17.0"
+    }
+
+    call SelectCohort {
+        input:
+            sample_manifest = sample_manifest,
+            phecodex_table = phecodex_table,
+            meta_data = meta_data,
+            phecode = phecode,
+            controls_per_case = controls_per_case,
+            age_bin_years = age_bin_years,
+            random_seed = random_seed,
+            min_cases = min_cases,
+            manifest_id_column = manifest_id_column,
+            pheno_id_column = pheno_id_column,
+            meta_id_column = meta_id_column,
+            sex_column = sex_column,
+            sex_values = sex_values,
+            batch_match_columns = batch_match_columns,
+            metadata_filters = metadata_filters,
+            ancestry_column = ancestry_column,
+            age_column = age_column,
+            dob_column = dob_column,
+            age_reference_date = age_reference_date,
+            docker = methbat_docker
+    }
+
+    # samples that still need pb-CpG-tools run on their BAM
+    scatter (row in read_tsv(SelectCohort.to_pileup)) {
+        call CpGPileup {
+            input:
+                sample_id = row[0],
+                bam = row[1],
+                bai = row[2],
+                ref_fasta = ref_fasta,
+                ref_fasta_fai = ref_fasta_fai,
+                threads = pileup_threads,
+                memory_gb = pileup_memory_gb,
+                min_mapq = pileup_min_mapq,
+                min_coverage = pileup_min_coverage,
+                preemptible = preemptible,
+                docker = methbat_docker
+        }
+    }
+
+    # samples with precomputed pb-CpG-tools output
+    scatter (row in read_tsv(SelectCohort.prepiled)) {
+        String prepiled_id = row[0]
+        File prepiled_bed = row[1]
+    }
+
+    Array[String] all_ids = flatten([CpGPileup.id, prepiled_id])
+    Array[File] all_beds = flatten([CpGPileup.combined_bed, prepiled_bed])
+
+    # MethBat signature holds every dataset in memory (~1 GB per human sample)
+    Int n_samples = length(all_ids)
+    Int default_signature_memory = 8 + ceil(1.5 * n_samples)
+
+    call MethbatSignature {
+        input:
+            sample_ids = all_ids,
+            combined_beds = all_beds,
+            labels_tsv = SelectCohort.labels,
+            prefix = phecode,
+            threads = signature_threads,
+            memory_gb = select_first([signature_memory_gb, default_signature_memory]),
+            min_zscore = min_zscore,
+            min_delta = min_delta,
+            min_sample_frac = min_sample_frac,
+            min_cpgs = min_cpgs,
+            max_gap = max_gap,
+            docker = methbat_docker
+    }
+
+    # per sample: cell-type deconvolution + methylation over the signature regions
+    scatter (pair in zip(all_ids, all_beds)) {
+        call SampleProfile {
+            input:
+                sample_id = pair.left,
+                combined_bed = pair.right,
+                regions = MethbatSignature.regions_tsv,
+                atlas = atlas,
+                min_active = deconvolve_min_active,
+                preemptible = preemptible,
+                docker = methbat_docker
+        }
+    }
+
+    call AdjustSignature {
+        input:
+            prefix = phecode,
+            cohort = SelectCohort.cohort,
+            meta_data = meta_data,
+            meta_id_column = meta_id_column,
+            covariates = adjust_covariates,
+            min_celltype_fraction = min_celltype_fraction,
+            signature_stats = MethbatSignature.stats,
+            sample_ids = SampleProfile.id,
+            deconvolution = SampleProfile.deconvolution,
+            profiles = SampleProfile.profile,
+            docker = methbat_docker
+    }
+
+    output {
+        File cohort = SelectCohort.cohort
+        File cohort_balance = SelectCohort.balance
+        File cohort_log = SelectCohort.log
+        File input_collection = MethbatSignature.collection
+        File signature_regions = MethbatSignature.regions
+        File signature_regions_autosomal = MethbatSignature.regions_autosomal
+        File signature_stats = MethbatSignature.stats
+        File signature_log = MethbatSignature.log
+        Array[File] deconvolution = SampleProfile.deconvolution
+        File celltype_fractions = AdjustSignature.celltype_fractions
+        File celltype_case_control = AdjustSignature.celltype_case_control
+        File signature_regions_adjusted = AdjustSignature.adjusted
+        File adjust_log = AdjustSignature.log
+    }
+}
+
+
+task SelectCohort {
+    input {
+        File sample_manifest
+        File phecodex_table
+        File meta_data
+        String phecode
+        Int controls_per_case
+        Int age_bin_years
+        Int random_seed
+        Int min_cases
+        String manifest_id_column
+        String pheno_id_column
+        String meta_id_column
+        String sex_column
+        String sex_values
+        String batch_match_columns
+        String metadata_filters
+        String ancestry_column
+        String age_column
+        String? dob_column
+        String? age_reference_date
+        String docker
+    }
+
+    Int disk_size = 20 + 2 * ceil(size(phecodex_table, "GB") + size(meta_data, "GB") + size(sample_manifest, "GB"))
+
+    command <<<
+        set -euo pipefail
+
+        cat > select_cohort.py <<'PYEOF'
+        import argparse
+        import gzip
+        import random
+        import re
+        import sys
+
+        import numpy as np
+        import pandas as pd
+
+        ID = "person_id"  # internal / output ID column name
+        TRUE_SET = {"true", "t", "1", "1.0", "yes"}
+        FALSE_SET = {"false", "f", "0", "0.0", "no"}
+
+
+        def log(*a):
+            print(*a, file=sys.stderr, flush=True)
+
+
+        def split_list(s, sep=","):
+            return [x.strip() for x in (s or "").split(sep) if x.strip()]
+
+
+        def sniff_sep(path):
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rt") as fh:
+                header = fh.readline()
+            return "\t" if "\t" in header else ","
+
+
+        def norm_id(s):
+            # AoU ids may be written as 1000234 or 1000234.0 depending on the writer
+            return s.astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
+
+
+        def read_columns(path, id_col, cols, ids=None, chunksize=100000):
+            """Read `cols` (+ id) from a CSV/TSV(.gz); rename id to ID; optionally keep only `ids`."""
+            sep = sniff_sep(path)
+            header = pd.read_csv(path, sep=sep, nrows=0).columns.tolist()
+            want = list(dict.fromkeys([id_col] + cols))
+            missing = [c for c in want if c not in header]
+            if missing:
+                sys.exit(f"ERROR: columns {missing} not found in {path}")
+            parts = []
+            for chunk in pd.read_csv(path, sep=sep, dtype=str, usecols=want,
+                                     chunksize=chunksize, keep_default_na=False):
+                chunk[id_col] = norm_id(chunk[id_col])
+                if ids is not None:
+                    chunk = chunk[chunk[id_col].isin(ids)]
+                parts.append(chunk)
+            df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=want)
+            df = df.apply(lambda s: s.str.strip())
+            return df.rename(columns={id_col: ID})
+
+
+        def parse_filters(spec):
+            """'a=x|y;b!=z' -> [(col, keep_bool, {values})]"""
+            out = []
+            for clause in split_list(spec, ";"):
+                m = re.match(r"^([^!=]+)(!?=)(.*)$", clause)
+                if not m:
+                    sys.exit(f"ERROR: bad filter clause '{clause}'")
+                col, op, vals = m.group(1).strip(), m.group(2), set(v.strip() for v in m.group(3).split("|"))
+                out.append((col, op == "=", vals))
+            return out
+
+
+        def norm_status(v):
+            s = str(v).strip().lower()
+            if s in TRUE_SET:
+                return 1
+            if s in FALSE_SET:
+                return 0
+            return np.nan  # blank / NA -> excluded (PheTK exclusion range)
+
+
+        def label_token(v):
+            return re.sub(r"[^A-Za-z0-9]+", "_", str(v)).strip("_") or "NA"
+
+
+        def main():
+            p = argparse.ArgumentParser()
+            p.add_argument("--manifest", required=True)
+            p.add_argument("--manifest-id-col", default="person_id")
+            p.add_argument("--phenotype", required=True)
+            p.add_argument("--pheno-id-col", default="person_id")
+            p.add_argument("--metadata", required=True)
+            p.add_argument("--meta-id-col", default="research_id")
+            p.add_argument("--phecode", required=True)
+            p.add_argument("--sex-col", default="inferred_sex")
+            p.add_argument("--sex-values", default="XX,XY")
+            p.add_argument("--batch-cols", default="pb_meth_caller")
+            p.add_argument("--filters", default="")
+            p.add_argument("--anc-col", default="ancestry_pred_other")
+            p.add_argument("--age-col", default="age")
+            p.add_argument("--dob-col", default=None)
+            p.add_argument("--reference-date", default=None)
+            p.add_argument("--controls-per-case", type=int, default=1)
+            p.add_argument("--age-bin", type=int, default=10)
+            p.add_argument("--seed", type=int, default=42)
+            p.add_argument("--min-cases", type=int, default=10)
+            a = p.parse_args()
+            SEX, ANC = a.sex_col, a.anc_col
+            batch_cols = split_list(a.batch_cols)
+            filters = parse_filters(a.filters)
+            if a.dob_col and not a.reference_date:
+                sys.exit("ERROR: --dob-col requires --reference-date")
+
+            # ---- sample universe: samples with methylation data ----
+            man = pd.read_csv(a.manifest, sep=sniff_sep(a.manifest), dtype=str, keep_default_na=False)
+            if a.manifest_id_col not in man.columns:
+                sys.exit(f"ERROR: manifest lacks column {a.manifest_id_col}")
+            man = man.rename(columns={a.manifest_id_col: ID})
+            for c in ("bam", "bai", "cpg_combined"):
+                if c not in man.columns:
+                    man[c] = ""
+            man = man.apply(lambda s: s.str.strip())
+            man[ID] = norm_id(man[ID])
+            usable = (man["cpg_combined"] != "") | ((man["bam"] != "") & (man["bai"] != ""))
+            if (~usable).any():
+                log(f"WARNING: {int((~usable).sum())} manifest rows have neither cpg_combined nor bam+bai; dropped")
+            man = man[usable]
+            if man[ID].duplicated().any():
+                sys.exit(f"ERROR: duplicated ids in manifest: {man[man[ID].duplicated()][ID].tolist()[:10]}")
+            ids = set(man[ID])
+            log(f"[1] manifest samples: {len(ids)}")
+
+            # ---- metadata: QC filters ----
+            age_cols = [a.dob_col] if a.dob_col else [a.age_col]
+            meta_cols = [SEX, ANC] + batch_cols + age_cols + [f[0] for f in filters]
+            dm = read_columns(a.metadata, a.meta_id_col, meta_cols, ids)
+            if dm[ID].duplicated().any():
+                log(f"WARNING: {int(dm[ID].duplicated().sum())} duplicated ids in metadata; keeping first")
+                dm = dm.drop_duplicates(ID)
+            log(f"[2] in metadata: {len(dm)} (not found: {len(ids) - len(dm)})")
+            for col, keep, vals in filters:
+                hit = dm[col].isin(vals)
+                before = len(dm)
+                dm = dm[hit] if keep else dm[~hit]
+                log(f"    filter {col}{'=' if keep else '!='}{'|'.join(sorted(vals))}: {before} -> {len(dm)}")
+
+            # strict matching variables must be present
+            allowed_sex = set(split_list(a.sex_values))
+            bad_sex = ~dm[SEX].isin(allowed_sex) if allowed_sex else (dm[SEX] == "")
+            if bad_sex.any():
+                log(f"    dropped {int(bad_sex.sum())} with {SEX} not in {sorted(allowed_sex)}: "
+                    f"{dict(dm.loc[bad_sex, SEX].replace('', '<blank>').value_counts())}")
+            dm = dm[~bad_sex]
+            for c in batch_cols:
+                blank = dm[c] == ""
+                if blank.any():
+                    log(f"    dropped {int(blank.sum())} with blank {c}")
+                dm = dm[~blank]
+
+            # age (missing age / ancestry is allowed; those samples match at lower tiers)
+            if a.dob_col:
+                dob = pd.to_datetime(dm[a.dob_col], errors="coerce")
+                dm["age"] = np.floor((pd.Timestamp(a.reference_date) - dob).dt.days / 365.25)
+            else:
+                dm["age"] = pd.to_numeric(dm[a.age_col], errors="coerce")
+            dm["age_bin"] = (dm["age"] // a.age_bin) * a.age_bin
+            dm[ANC] = dm[ANC].replace("", np.nan)
+            log(f"[3] after QC: {len(dm)} (missing age: {int(dm['age'].isna().sum())}, "
+                f"missing {ANC}: {int(dm[ANC].isna().sum())})")
+
+            # ---- phenotype ----
+            ph = read_columns(a.phenotype, a.pheno_id_col, [a.phecode], set(dm[ID]))
+            ph["status"] = ph[a.phecode].map(norm_status)
+            nstat = ph.dropna(subset=["status"]).groupby(ID)["status"].nunique()
+            conflicted = set(nstat[nstat > 1].index)
+            if conflicted:
+                log(f"WARNING: {len(conflicted)} samples with conflicting {a.phecode} status; dropped")
+            ph = ph[~ph[ID].isin(conflicted)].dropna(subset=["status"]).drop_duplicates(ID)
+            log(f"[4] with defined {a.phecode} status: {len(ph)} "
+                f"(not in phenotype table or excluded: {len(dm) - len(ph)})")
+
+            df = ph[[ID, "status"]].merge(dm, on=ID, how="inner")
+            cases = df[df.status == 1].sort_values(ID).reset_index(drop=True)
+            controls = df[df.status == 0].sort_values(ID).reset_index(drop=True)
+            log(f"    eligible cases={len(cases)} controls={len(controls)}")
+            if len(cases) < a.min_cases:
+                sys.exit(f"ERROR: only {len(cases)} eligible cases for {a.phecode} (< {a.min_cases})")
+
+            # ---- matching: without replacement; sex + batch columns are never relaxed ----
+            # MethBat signature performs no covariate adjustment, so matching is the only
+            # confounder control. Age is relaxed before ancestry because meQTL-driven
+            # ancestry differences can exceed the default 20% delta cutoff.
+            strict = [SEX] + batch_cols
+            tiers = [
+                ("exact", strict + [ANC, "age_bin"]),
+                ("relax_age", strict + [ANC]),
+                ("relax_ancestry", strict + ["age_bin"]),
+                ("strict_only", strict),
+            ]
+            rng = random.Random(a.seed)
+            need = {pid: a.controls_per_case for pid in cases[ID]}
+            used = set()
+            matches = []  # (control_id, case_id, tier)
+            for tier, keys in tiers:
+                pending = cases[cases[ID].map(need) > 0]
+                if pending.empty:
+                    break
+                # groupby drops NaN keys, so cases missing age/ancestry fall to later tiers
+                for key, grp in pending.groupby(keys, sort=True):
+                    key = key if isinstance(key, tuple) else (key,)
+                    mask = np.ones(len(controls), dtype=bool)
+                    for col, val in zip(keys, key):
+                        mask &= (controls[col] == val).to_numpy()
+                    pool = sorted(set(controls.loc[mask, ID]) - used)
+                    rng.shuffle(pool)
+                    case_ids = sorted(grp[ID])
+                    # round-robin so each case gets one control before any gets a second
+                    progressed = True
+                    while pool and progressed:
+                        progressed = False
+                        for cid in case_ids:
+                            if need[cid] > 0 and pool:
+                                ctrl = pool.pop()
+                                used.add(ctrl)
+                                need[cid] -= 1
+                                matches.append((ctrl, cid, tier))
+                                progressed = True
+
+            short = {k: v for k, v in need.items() if v > 0}
+            if short:
+                log(f"WARNING: {len(short)} cases did not receive all {a.controls_per_case} controls "
+                    f"(missing {sum(short.values())}; no controls left with the same {', '.join(strict)})")
+            m = pd.DataFrame(matches, columns=[ID, "matched_case", "match_tier"])
+            log("[5] control match tiers:\n" + m["match_tier"].value_counts().to_string())
+
+            case_out = cases.assign(group="case", matched_case="", match_tier="case")
+            ctrl_out = controls.merge(m, on=ID, how="inner").assign(group="control")
+            cohort = pd.concat([case_out, ctrl_out], ignore_index=True)
+            cohort = cohort.merge(man[[ID, "bam", "bai", "cpg_combined"]], on=ID, how="left")
+            cohort["age_bin"] = cohort["age_bin"].astype("Int64")
+            cols = list(dict.fromkeys([ID, "group", SEX] + batch_cols +
+                                      [ANC, "age", "age_bin", "match_tier", "matched_case", "bam", "bai", "cpg_combined"]))
+            cohort[cols].to_csv(f"{a.phecode}.cohort.tsv", sep="\t", index=False)
+
+            # ---- balance table ----
+            rows = []
+            for var in list(dict.fromkeys([SEX] + batch_cols + [ANC, "age_bin"])):
+                tab = pd.crosstab(cohort[var].astype(str), cohort["group"])
+                for lvl, r in tab.iterrows():
+                    rows.append({"variable": var, "level": lvl,
+                                 "case": int(r.get("case", 0)), "control": int(r.get("control", 0))})
+            age_mean = cohort.groupby("group")["age"].mean().round(2)
+            rows.append({"variable": "age_mean", "level": "",
+                         "case": str(age_mean.get("case")), "control": str(age_mean.get("control"))})
+            pd.DataFrame(rows).to_csv(f"{a.phecode}.cohort_balance.tsv", sep="\t", index=False)
+            log(f"[6] final cohort: cases={len(case_out)} controls={len(ctrl_out)}")
+
+            # ---- files for WDL (no header) ----
+            use_pileup = cohort["cpg_combined"] != ""
+            cohort.loc[~use_pileup, [ID, "bam", "bai"]].to_csv("to_pileup.tsv", sep="\t", index=False, header=False)
+            cohort.loc[use_pileup, [ID, "cpg_combined"]].to_csv("prepiled.tsv", sep="\t", index=False, header=False)
+            labels = cohort["group"] + ";SEX_" + cohort[SEX].map(label_token)
+            for c in batch_cols:
+                labels = labels + ";" + label_token(c).upper() + "_" + cohort[c].map(label_token)
+            pd.DataFrame({ID: cohort[ID], "labels": labels}).to_csv("labels.tsv", sep="\t", index=False, header=False)
+
+
+        if __name__ == "__main__":
+            main()
+        PYEOF
+
+        python3 select_cohort.py \
+            --manifest ~{sample_manifest} \
+            --manifest-id-col ~{manifest_id_column} \
+            --phenotype ~{phecodex_table} \
+            --pheno-id-col ~{pheno_id_column} \
+            --metadata ~{meta_data} \
+            --meta-id-col ~{meta_id_column} \
+            --phecode ~{phecode} \
+            --sex-col ~{sex_column} \
+            --sex-values '~{sex_values}' \
+            --batch-cols '~{batch_match_columns}' \
+            --filters '~{metadata_filters}' \
+            --anc-col ~{ancestry_column} \
+            --age-col ~{age_column} \
+            ~{"--dob-col " + dob_column} \
+            ~{"--reference-date " + age_reference_date} \
+            --controls-per-case ~{controls_per_case} \
+            --age-bin ~{age_bin_years} \
+            --seed ~{random_seed} \
+            --min-cases ~{min_cases} \
+            2>&1 | tee ~{phecode}.cohort.log
+    >>>
+
+    output {
+        File cohort = "~{phecode}.cohort.tsv"
+        File balance = "~{phecode}.cohort_balance.tsv"
+        File log = "~{phecode}.cohort.log"
+        File to_pileup = "to_pileup.tsv"
+        File prepiled = "prepiled.tsv"
+        File labels = "labels.tsv"
+    }
+
+    runtime {
+        docker: docker
+        memory: "8 GB"
+        cpu: 2
+        disks: "local-disk " + disk_size + " HDD"
+        preemptible: 1
+    }
+}
+
+
+task CpGPileup {
+    input {
+        String sample_id
+        File bam
+        File bai
+        File? ref_fasta
+        File? ref_fasta_fai
+        Int threads = 8
+        Int memory_gb = 32
+        Int? min_mapq
+        Int? min_coverage
+        Int preemptible = 1
+        String docker
+    }
+
+    Int disk_size = 30 + ceil(size(bam, "GB")) + ceil(size(ref_fasta, "GB"))
+
+    command <<<
+        set -euo pipefail
+
+        # keep the index next to the BAM regardless of how the backend localizes them
+        ln -s ~{bam} input.bam
+        ln -s ~{bai} input.bam.bai
+
+        REF_ARGS=""
+        if [ -n "~{default='' ref_fasta}" ]; then
+            ln -s ~{default='' ref_fasta} ref.fa
+            ln -s ~{default='' ref_fasta_fai} ref.fa.fai
+            REF_ARGS="--modsites-mode reference --ref ref.fa"
+        fi
+
+        aligned_bam_to_cpg_scores \
+            --bam input.bam \
+            --output-prefix ~{sample_id} \
+            --threads ~{threads} \
+            ${REF_ARGS} \
+            ~{"--min-mapq " + min_mapq} \
+            ~{"--min-coverage " + min_coverage}
+    >>>
+
+    output {
+        String id = sample_id
+        File combined_bed = "~{sample_id}.combined.bed.gz"
+        File combined_bed_tbi = "~{sample_id}.combined.bed.gz.tbi"
+    }
+
+    runtime {
+        docker: docker
+        memory: memory_gb + " GB"
+        cpu: threads
+        disks: "local-disk " + disk_size + " SSD"
+        preemptible: preemptible
+    }
+}
+
+
+task MethbatSignature {
+    input {
+        Array[String] sample_ids
+        Array[File] combined_beds
+        File labels_tsv
+        String prefix
+        Int threads = 16
+        Int memory_gb = 64
+        Float? min_zscore
+        Float? min_delta
+        Float? min_sample_frac
+        Int? min_cpgs
+        Int? max_gap
+        String docker
+    }
+
+    Int disk_size = 50 + 2 * ceil(size(combined_beds, "GB"))
+
+    command <<<
+        set -euo pipefail
+
+        IDS=(~{sep=' ' sample_ids})
+        BEDS=(~{sep=' ' combined_beds})
+        if [ "${#IDS[@]}" -ne "${#BEDS[@]}" ]; then
+            echo "ERROR: ${#IDS[@]} ids vs ${#BEDS[@]} beds" >&2; exit 1
+        fi
+
+        # MethBat v0.17 takes the pb-CpG-tools *prefix*; give every sample a uniform name
+        mkdir -p cpg
+        printf "identifier\tfilename\tlabels\n" > ~{prefix}.collection.tsv
+        for i in "${!IDS[@]}"; do
+            id="${IDS[$i]}"
+            ln -s "${BEDS[$i]}" "cpg/${id}.combined.bed.gz"
+            lab=$(awk -F'\t' -v id="${id}" '$1==id {print $2; exit}' ~{labels_tsv})
+            if [ -z "${lab}" ]; then echo "ERROR: no label for ${id}" >&2; exit 1; fi
+            printf "%s\t%s\t%s\n" "${id}" "$(pwd)/cpg/${id}" "${lab}" >> ~{prefix}.collection.tsv
+        done
+
+        n_case=$(awk -F'\t' 'NR>1 && $3 ~ /(^|;)case(;|$)/' ~{prefix}.collection.tsv | wc -l)
+        n_ctrl=$(awk -F'\t' 'NR>1 && $3 ~ /(^|;)control(;|$)/' ~{prefix}.collection.tsv | wc -l)
+        echo "collection: cases=${n_case} controls=${n_ctrl}" | tee ~{prefix}.signature.log
+
+        methbat signature \
+            --threads ~{threads} \
+            --baseline-category control \
+            --compare-category case \
+            --input-collection ~{prefix}.collection.tsv \
+            --output-prefix ~{prefix} \
+            ~{"--min-zscore " + min_zscore} \
+            ~{"--min-delta " + min_delta} \
+            ~{"--min-sample-frac " + min_sample_frac} \
+            ~{"--min-cpgs " + min_cpgs} \
+            ~{"--max-gap " + max_gap} \
+            2>&1 | tee -a ~{prefix}.signature.log
+
+        # sex chromosomes carry X-inactivation / Y-presence signal; keep an autosome-only set
+        awk -F'\t' '/^#/ || $1 ~ /^(chr)?[0-9]+$/' ~{prefix}.signature_regions.bed \
+            > ~{prefix}.signature_regions.autosomal.bed
+
+        # region file for `methbat profile` (header required; label carries the signature call)
+        { printf "chrom\tstart\tend\tcpg_label\n";
+          awk -F'\t' -v OFS='\t' '!/^#/ && NF>=3 {print $1, $2, $3, $1":"$2"-"$3"|"$4}' ~{prefix}.signature_regions.bed; } \
+            > ~{prefix}.signature_regions.tsv
+
+        echo "signature regions (all):       $(awk '!/^#/' ~{prefix}.signature_regions.bed | wc -l)" | tee -a ~{prefix}.signature.log
+        echo "signature regions (autosomal): $(awk '!/^#/' ~{prefix}.signature_regions.autosomal.bed | wc -l)" | tee -a ~{prefix}.signature.log
+    >>>
+
+    output {
+        File collection = "~{prefix}.collection.tsv"
+        File regions = "~{prefix}.signature_regions.bed"
+        File regions_autosomal = "~{prefix}.signature_regions.autosomal.bed"
+        File regions_tsv = "~{prefix}.signature_regions.tsv"
+        File stats = "~{prefix}.signature_stats.tsv"
+        File log = "~{prefix}.signature.log"
+    }
+
+    runtime {
+        docker: docker
+        memory: memory_gb + " GB"
+        cpu: threads
+        disks: "local-disk " + disk_size + " SSD"
+        preemptible: 0
+    }
+}
+
+
+task SampleProfile {
+    input {
+        String sample_id
+        File combined_bed
+        File regions
+        File? atlas
+        Float? min_active
+        Int preemptible = 1
+        String docker
+    }
+
+    Int disk_size = 20 + 2 * ceil(size(combined_bed, "GB"))
+
+    command <<<
+        set -euo pipefail
+
+        mkdir -p cpg
+        ln -s ~{combined_bed} cpg/~{sample_id}.combined.bed.gz
+
+        methbat deconvolve \
+            --input-prefix cpg/~{sample_id} \
+            --atlas-regions ~{default="/opt/methbat/cell_atlas/39Bisulfite.methbat.tsv" atlas} \
+            --output-estimate ~{sample_id}.deconvolution.json \
+            ~{"--min-active " + min_active}
+
+        n_regions=$(awk 'NR>1 && !/^#/' ~{regions} | wc -l)
+        if [ "${n_regions}" -gt 0 ]; then
+            methbat profile \
+                --input-prefix cpg/~{sample_id} \
+                --input-regions ~{regions} \
+                --output-region-profile ~{sample_id}.signature_profile.tsv
+        else
+            echo "no signature regions; skipping profile" >&2
+            printf "chrom\tstart\tend\tcpg_label\tmean_combined_methyl\n" > ~{sample_id}.signature_profile.tsv
+        fi
+    >>>
+
+    output {
+        String id = sample_id
+        File deconvolution = "~{sample_id}.deconvolution.json"
+        File profile = "~{sample_id}.signature_profile.tsv"
+    }
+
+    runtime {
+        docker: docker
+        memory: "8 GB"
+        cpu: 2
+        disks: "local-disk " + disk_size + " HDD"
+        preemptible: preemptible
+    }
+}
+
+
+task AdjustSignature {
+    input {
+        String prefix
+        File cohort
+        File meta_data
+        String meta_id_column
+        String covariates
+        Float min_celltype_fraction
+        File signature_stats
+        Array[String] sample_ids
+        Array[File] deconvolution
+        Array[File] profiles
+        String docker
+    }
+
+    Int disk_size = 20 + ceil(size(meta_data, "GB") + size(profiles, "GB") + size(deconvolution, "GB"))
+
+    command <<<
+        set -euo pipefail
+
+        IDS=(~{sep=' ' sample_ids})
+        DEC=(~{sep=' ' deconvolution})
+        PRO=(~{sep=' ' profiles})
+        printf "%s\n" "${IDS[@]}" > ids.txt
+        printf "%s\n" "${DEC[@]}" > deconvolution.txt
+        printf "%s\n" "${PRO[@]}" > profiles.txt
+
+        cat > adjust_signature.py <<'PYEOF'
+        import argparse
+        import gzip
+        import json
+        import sys
+
+        import numpy as np
+        import pandas as pd
+        import statsmodels.api as sm
+        from scipy.stats import mannwhitneyu
+        from statsmodels.stats.multitest import multipletests
+
+        ID = "person_id"
+
+
+        def log(*a):
+            print(*a, file=sys.stderr, flush=True)
+
+
+        def lines(path):
+            with open(path) as fh:
+                return [x.strip() for x in fh if x.strip()]
+
+
+        def sniff_sep(path):
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rt") as fh:
+                return "\t" if "\t" in fh.readline() else ","
+
+
+        def norm_id(s):
+            return s.astype(str).str.strip().str.replace(r"\.0+$", "", regex=True)
+
+
+        def read_meta(path, id_col, cols, ids):
+            sep = sniff_sep(path)
+            header = pd.read_csv(path, sep=sep, nrows=0).columns.tolist()
+            missing = [c for c in [id_col] + cols if c not in header]
+            if missing:
+                sys.exit(f"ERROR: covariate columns {missing} not in {path}")
+            parts = []
+            for ch in pd.read_csv(path, sep=sep, dtype=str, usecols=[id_col] + cols,
+                                  chunksize=100000, keep_default_na=False):
+                ch[id_col] = norm_id(ch[id_col])
+                parts.append(ch[ch[id_col].isin(ids)])
+            df = pd.concat(parts).drop_duplicates(id_col).rename(columns={id_col: ID})
+            return df.set_index(ID).apply(lambda s: s.str.strip()).replace("", np.nan)
+
+
+        def encode(df):
+            """numeric columns as-is, others one-hot (drop first); drop constant columns"""
+            out = []
+            for c in df.columns:
+                num = pd.to_numeric(df[c], errors="coerce")
+                if num.notna().sum() >= 0.95 * df[c].notna().sum():
+                    out.append(num.rename(c))
+                else:
+                    d = pd.get_dummies(df[c], prefix=c, drop_first=True, dtype=float)
+                    d[df[c].isna()] = np.nan
+                    out.append(d)
+            X = pd.concat(out, axis=1) if out else pd.DataFrame(index=df.index)
+            return X.loc[:, X.std(skipna=True) > 0]
+
+
+        def fit(y, X):
+            Xc = sm.add_constant(X, has_constant="add")
+            r = sm.OLS(y, Xc).fit(cov_type="HC3")
+            return r.params["status"], r.bse["status"], r.pvalues["status"]
+
+
+        def main():
+            p = argparse.ArgumentParser()
+            p.add_argument("--prefix", required=True)
+            p.add_argument("--cohort", required=True)
+            p.add_argument("--meta", required=True)
+            p.add_argument("--meta-id-col", default="research_id")
+            p.add_argument("--covariates", default="")
+            p.add_argument("--min-celltype-fraction", type=float, default=0.01)
+            p.add_argument("--stats", required=True)
+            p.add_argument("--ids", required=True)
+            p.add_argument("--deconvolution", required=True)
+            p.add_argument("--profiles", required=True)
+            a = p.parse_args()
+
+            ids, dec, pro = lines(a.ids), lines(a.deconvolution), lines(a.profiles)
+            if not (len(ids) == len(dec) == len(pro)):
+                sys.exit("ERROR: ids/deconvolution/profiles length mismatch")
+
+            cohort = pd.read_csv(a.cohort, sep="\t", dtype=str).set_index(ID)
+            status = (cohort.loc[ids, "group"] == "case").astype(float).rename("status")
+
+            # ---- cell-type fractions (MethBat deconvolve) ----
+            rows = []
+            for i, f in zip(ids, dec):
+                with open(f) as fh:
+                    m = json.load(fh)["metrics"]
+                rows.append({ID: i, **m["normalized_fraction"], "nnls_residual_error": m.get("nnls_residual_error")})
+            cf = pd.DataFrame(rows).set_index(ID).astype(float)
+            cell_types = [c for c in cf.columns if c != "nnls_residual_error"]
+            out = cf.join(cohort[["group"]])
+            out.reset_index().to_csv(f"{a.prefix}.celltype_fractions.tsv", sep="\t", index=False)
+
+            cc = []
+            for c in cell_types + ["nnls_residual_error"]:
+                x_case, x_ctrl = cf.loc[status == 1, c].dropna(), cf.loc[status == 0, c].dropna()
+                pval = mannwhitneyu(x_case, x_ctrl).pvalue if x_case.nunique() + x_ctrl.nunique() > 2 else np.nan
+                cc.append({"cell_type": c, "mean_case": x_case.mean(), "mean_control": x_ctrl.mean(),
+                           "diff_case_minus_control": x_case.mean() - x_ctrl.mean(), "mannwhitney_p": pval})
+            cc = pd.DataFrame(cc)
+            cc["bonferroni_p"] = np.minimum(cc["mannwhitney_p"] * len(cc), 1.0)
+            cc.to_csv(f"{a.prefix}.celltype_case_control.tsv", sep="\t", index=False)
+            shown = cc[(cc["mean_case"] > 0) | (cc["mean_control"] > 0)]
+            log("cell-type fractions (non-zero), case vs control:\n" + shown.round(4).to_string(index=False))
+
+            # cell types used as covariates: abundant enough, variable; drop the most abundant
+            # as reference because normalized fractions sum to 1
+            means = cf[cell_types].mean()
+            keep = [c for c in cell_types if means[c] >= a.min_celltype_fraction and cf[c].std() > 0]
+            if keep:
+                ref = means[keep].idxmax()
+                keep = [c for c in keep if c != ref]
+                log(f"cell-type covariates: {keep} (reference: {ref})")
+            X_cell = cf[keep]
+
+            # ---- demographic / batch covariates ----
+            cov_cols = [c.strip() for c in a.covariates.split(",") if c.strip()]
+            X_cov = encode(read_meta(a.meta, a.meta_id_col, cov_cols, set(ids))) if cov_cols else pd.DataFrame(index=ids)
+            X_cov = X_cov.reindex(ids)
+            log(f"covariate design columns: {list(X_cov.columns)}")
+
+            design = pd.concat([status, X_cov, X_cell], axis=1).loc[ids]
+            complete = design.notna().all(axis=1)
+            if (~complete).any():
+                log(f"WARNING: {int((~complete).sum())} samples lack covariates and are excluded from adjusted models")
+            design = design[complete]
+
+            # ---- per-region methylation from methbat profile ----
+            vals, labels = {}, {}
+            for i, f in zip(ids, pro):
+                df = pd.read_csv(f, sep="\t", comment="#", dtype={"chrom": str})
+                if df.empty or "mean_combined_methyl" not in df.columns:
+                    continue
+                key = df["chrom"] + ":" + df["start"].astype(str) + "-" + df["end"].astype(str)
+                lab = df["cpg_label"].astype(str).str.split("|").str[-1] if "cpg_label" in df.columns else ""
+                vals[i] = pd.Series(pd.to_numeric(df["mean_combined_methyl"], errors="coerce").values, index=key)
+                labels.update(zip(key, np.asarray(lab)))
+            cols = ["region", "signature_label", "n", "n_case", "n_control",
+                    "beta_unadjusted", "p_unadjusted",
+                    "beta_covariates", "p_covariates",
+                    "beta_full", "se_full", "p_full", "fdr_full", "bonferroni_full",
+                    "attenuation_frac", "robust_to_adjustment"]
+            if not vals:
+                log("no signature regions to test")
+                pd.DataFrame(columns=cols).to_csv(f"{a.prefix}.signature_regions.adjusted.tsv", sep="\t", index=False)
+                return
+            M = pd.DataFrame(vals)  # region x sample
+
+            res = []
+            for region, y in M.iterrows():
+                y = y.reindex(design.index).dropna()
+                if y.nunique() < 2:
+                    continue
+                d = design.loc[y.index]
+                if d["status"].nunique() < 2:
+                    continue
+                b0, _, p0 = fit(y, d[["status"]])
+                b1, _, p1 = fit(y, d[["status"] + list(X_cov.columns)])
+                b2, s2, p2 = fit(y, d)
+                res.append({"region": region, "signature_label": labels.get(region, ""),
+                            "n": len(y), "n_case": int(d["status"].sum()), "n_control": int((1 - d["status"]).sum()),
+                            "beta_unadjusted": b0, "p_unadjusted": p0,
+                            "beta_covariates": b1, "p_covariates": p1,
+                            "beta_full": b2, "se_full": s2, "p_full": p2})
+            res = pd.DataFrame(res, columns=[c for c in cols if c not in
+                                             ("fdr_full", "bonferroni_full", "attenuation_frac", "robust_to_adjustment")])
+            if len(res):
+                res["fdr_full"] = multipletests(res["p_full"], method="fdr_bh")[1]
+                res["bonferroni_full"] = np.minimum(res["p_full"] * len(res), 1.0)
+                res["attenuation_frac"] = 1 - res["beta_full"] / res["beta_unadjusted"]
+                res["robust_to_adjustment"] = (res["fdr_full"] < 0.05) & \
+                    (np.sign(res["beta_full"]) == np.sign(res["beta_unadjusted"]))
+                res = res.sort_values("p_full")
+            # carry MethBat's own (unadjusted) signature statistics alongside
+            st = pd.read_csv(a.stats, sep="\t", comment="#", dtype={"chrom": str})
+            if not st.empty:
+                st["region"] = st["chrom"] + ":" + st["start"].astype(str) + "-" + st["end"].astype(str)
+                st = st.rename(columns={"t_value": "methbat_t_value", "mean1": "methbat_mean_control",
+                                        "mean2": "methbat_mean_case"})
+                extra = ["methbat_t_value", "methbat_mean_control", "methbat_mean_case"]
+                res = res.merge(st[["region"] + extra], on="region", how="left")
+                cols = cols + extra
+            res = res.reindex(columns=cols)
+            res.to_csv(f"{a.prefix}.signature_regions.adjusted.tsv", sep="\t", index=False)
+            log(f"regions tested: {len(res)}; robust after cell-type + covariate adjustment (FDR<0.05): "
+                f"{int(res['robust_to_adjustment'].sum()) if len(res) else 0}")
+
+
+        if __name__ == "__main__":
+            main()
+        PYEOF
+
+        python3 adjust_signature.py \
+            --prefix ~{prefix} \
+            --cohort ~{cohort} \
+            --meta ~{meta_data} \
+            --meta-id-col ~{meta_id_column} \
+            --covariates '~{covariates}' \
+            --min-celltype-fraction ~{min_celltype_fraction} \
+            --stats ~{signature_stats} \
+            --ids ids.txt \
+            --deconvolution deconvolution.txt \
+            --profiles profiles.txt \
+            2>&1 | tee ~{prefix}.adjust.log
+    >>>
+
+    output {
+        File celltype_fractions = "~{prefix}.celltype_fractions.tsv"
+        File celltype_case_control = "~{prefix}.celltype_case_control.tsv"
+        File adjusted = "~{prefix}.signature_regions.adjusted.tsv"
+        File log = "~{prefix}.adjust.log"
+    }
+
+    runtime {
+        docker: docker
+        memory: "16 GB"
+        cpu: 2
+        disks: "local-disk " + disk_size + " HDD"
+        preemptible: 1
+    }
+}

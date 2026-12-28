@@ -102,6 +102,9 @@ jobs:
       - name: Build project
         run: cargo build --release
 
+      - name: Run Rust regression tests
+        run: cargo test --release --locked
+
       - name: Test evaluate command (if truth data available)
         run: |
           if [ -f "test/HG002_HLA-A.all.fa" ] && [ -f "test/HG002_HLA_query.fasta" ]; then
@@ -148,8 +151,31 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Install system dependencies
+        run: |
+          sudo sed -i 's/^deb/# deb/g' /etc/apt/sources.list.d/*microsoft*.list || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            libcurl4-openssl-dev \
+            libssl-dev \
+            zlib1g-dev \
+            libbz2-dev \
+            liblzma-dev
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # fmt and clippy report problems but do not fail the job yet: in-flight branches
+      # still carry pre-existing warnings. Remove continue-on-error to enforce them.
+      - name: Check formatting
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        continue-on-error: true
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Check for common issues
         run: |

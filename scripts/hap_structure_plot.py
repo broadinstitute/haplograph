@@ -1059,7 +1059,8 @@ def plot_gene_structure(annot, filename, hap_number=14, genes=None, region=None,
                         sample_col="Sample", hap_col=None, bounds=None, crop_to_bounds=False,
                         orient_by=None, fragmented="drop", out_dir="/home/jupyter/Gene_Structure",
                         ancestry_df=None, ancestry_id_col="research_id",
-                        ancestry_col="ancestry_pred", **plot_kws):
+                        ancestry_col="ancestry_pred", feature=("gene", "pseudogene"),
+                        **plot_kws):
     """Annotation table -> figure, in one call.
 
     annot    : the single annotation DataFrame (Contig, Category, Spos, Epos, Strand,
@@ -1071,6 +1072,8 @@ def plot_gene_structure(annot, filename, hap_number=14, genes=None, region=None,
     bounds         : e.g. ("HLA-F", "HLA-A") keeps only complete annotations (both genes on
                      one contig); crop_to_bounds=True also drops genes outside them.
     Genes_dict     : optional precomputed groups; otherwise groups come from `annot`.
+    feature        : Category values counted as genes (see find_haplotype_structures);
+                     exon_structure_annot.py tables use "gene" and "partial".
     ancestry_df    : optional DataFrame with columns "research_id" (matched to `sample_col`)
                      and "ancestry_pred"; stratifies the count bars by ancestry. Also
                      accepts ancestry_stack="share"|"count" and ancestry_colors={...}.
@@ -1087,7 +1090,7 @@ def plot_gene_structure(annot, filename, hap_number=14, genes=None, region=None,
         Genes_dict=Genes_dict, label_col=t, sample_col=sample_col, hap_col=hap_col,
         bounds=bounds, crop_to_bounds=crop_to_bounds, orient_by=orient_by,
         fragmented=fragmented, ancestry_df=ancestry_df,
-        ancestry_id_col=ancestry_id_col, ancestry_col=ancestry_col)
+        ancestry_id_col=ancestry_id_col, ancestry_col=ancestry_col, feature=feature)
     prefix = os.path.join(out_dir, os.path.basename(filename).replace(".json", ""))
     plot_haplotype_structures(feat, prefix, **plot_kws)
     haps.to_csv(f"{prefix}_haplotype_assignments.tsv", sep="\t", index=False)

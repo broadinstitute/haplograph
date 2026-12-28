@@ -79,9 +79,12 @@ haplograph haplopan \
 - `--output-prefix`: Output prefix for intermediate and final files
 
 **Outputs:**
+- `{prefix}.haplopan.tsv`: Selected alleles with copy number, per-copy k-mer depth, residual distance, and for each selected allele the number of allele-specific k-mers and how many of them occur in the reads
 - `{prefix}.tmp.ref.fasta`: Best-matching pangenome allele sequences
-- `{prefix}.tmp.bam` / `{prefix}.tmp.sorted.bam`: Realigned reads against the best alleles
-- `{prefix}.final.fasta`: Final assembled haplotype sequences
+- `{prefix}.tmp.sorted.bam`: Locus reads realigned to the selected alleles (`minimap2 -x map-hifi|map-ont|sr` from `--data-technology`), keeping `MM`/`ML`/`HP`/`PS` tags
+- Per-allele assembly (`{prefix}.final.fasta`) is not implemented yet; `--window-size` and `--pileup` are reserved for it
+
+**How alleles are chosen:** canonical k-mer counts from reads overlapping `--locus` are explained greedily by `--ploidy` panel alleles. One allele copy is scaled to the median read count of k-mers that occur exactly once in every panel allele, so copy-number differences (deletions, duplications) are scored by dosage, and k-mers an allele has but the reads lack are penalised. An allele whose specific k-mers are mostly absent from the reads (for example a deletion junction) is reported with a warning: it was chosen on dosage alone and its breakpoint is unconfirmed.
 
 
 ### 2. Haplograph (Bam Continuous Region Analysis)

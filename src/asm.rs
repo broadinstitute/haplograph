@@ -6,6 +6,7 @@ use flate2::read::GzDecoder;
 use itertools::Itertools;
 use log::{info, warn};
 use ndarray::Array2;
+use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -15,19 +16,52 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::path::PathBuf;
 
+/// A loaded graph: `(node id -> node record, node id -> successor node ids)`.
+pub type Graph = (HashMap<String, NodeInfo>, HashMap<String, Vec<String>>);
+/// One assembled haplotype: `(node ids, sequence, supporting reads, total support, span)`.
+pub type HaplotypePath = (Vec<String>, String, HashSet<String>, usize, usize);
+/// Best haplotype path per haplotype index.
+pub type HaplotypePaths = HashMap<usize, HaplotypePath>;
+/// Assembly output: `(best path per haplotype, node records, edges)`.
+pub type Assembly = (
+    HaplotypePaths,
+    HashMap<String, NodeInfo>,
+    HashMap<String, Vec<String>>,
+);
+/// A path through the graph with the haplotype indices it is consistent with.
+#[cfg(test)]
+type ConstrainedPath = (Vec<String>, HashSet<usize>);
+/// An unscored path: `(node ids, sequence, supporting reads)`.
+#[cfg(test)]
+type PathSequence = (Vec<String>, String, HashSet<String>);
+
 #[derive(Debug, Clone)]
 pub struct NodeInfo {
     pub seq: String,
     pub cigar: String,
     pub support_reads: usize,
+    // Raw GFA attributes kept on the node record; nothing reads them yet
+    // (`read_names_set` is the parsed form used everywhere).
+    #[allow(dead_code)]
     pub allele_frequency: String,
+    #[allow(dead_code)]
     pub read_names: String,
+    /// Parsed, deduplicated read base names (the `read_names` string is only
+    /// parsed once, at graph load, instead of on every `get_read_name_list`).
+    pub read_names_set: HashSet<String>,
     pub methyl_info: HashMap<usize, f32>,
 }
 
-pub fn load_graph(
-    filename: &PathBuf,
-) -> AnyhowResult<(HashMap<String, NodeInfo>, HashMap<String, Vec<String>>)> {
+/// Parse the raw comma-separated `read_names` annotation into a set of read base
+/// names (dropping any `|pos` suffix and stray quotes).
+pub fn parse_read_names(read_names: &str) -> HashSet<String> {
+    read_names
+        .split(',')
+        .map(|x| x.split('|').next().unwrap_or("").replace('"', ""))
+        .collect()
+}
+
+pub fn load_graph(filename: &PathBuf) -> AnyhowResult<Graph> {
     let file = File::open(filename)?;
     let reader: Box<dyn BufRead> = if filename.ends_with(".gz") {
         Box::new(BufReader::new(GzDecoder::new(file)))
@@ -80,6 +114,7 @@ pub fn load_graph(
                     }),
                 allele_frequency: value["allele_frequency"].to_string(),
                 read_names: value["read_names"].to_string(),
+                read_names_set: parse_read_names(&value["read_names"].to_string()),
                 methyl_info: methyl_info_dict,
             };
             node_info.insert(name.to_string(), value_info);
@@ -96,6 +131,7 @@ pub fn load_graph(
     Ok((node_info, edge_info))
 }
 
+#[cfg(test)]
 pub fn find_source_node(edge_info: &HashMap<String, Vec<String>>) -> Vec<String> {
     let mut source_nodes = HashSet::new();
     let mut target_nodes = HashSet::new();
@@ -115,7 +151,7 @@ pub fn find_parallele_nodes(
     node_info: &HashMap<String, NodeInfo>,
 ) -> HashMap<String, HashSet<String>> {
     let mut all_nodes: HashMap<String, HashSet<String>> = HashMap::new();
-    for (node, node_info) in node_info.iter() {
+    for node in node_info.keys() {
         let interval_name = node.split(".").collect::<Vec<_>>()[1];
         all_nodes
             .entry(interval_name.to_string().clone())
@@ -181,68 +217,76 @@ pub fn identify_heterozygous_nodes(
             .cmp(&util::split_locus(b.to_string()).1)
     });
 
-    for interval_name in interval_list.iter() {
-        let (chromo, start, end) = util::split_locus(interval_name.to_string());
-        let node_vec = all_nodes.get(*interval_name).unwrap();
+    // Each interval's combinatorial het-set search is independent, so run the
+    // intervals in parallel and merge the chosen node sets afterward.
+    let results: Vec<(String, Vec<String>)> = interval_list
+        .par_iter()
+        .filter_map(|interval_name| {
+            let node_vec = all_nodes.get(*interval_name).unwrap();
 
-        let mut candidates: Vec<(String, HashSet<String>)> = node_vec
-            .iter()
-            .map(|node| (node.clone(), get_read_name_list(node_info, node.clone())))
-            .filter(|(_, reads)| reads.len() >= HET_MIN_NODE_SUPPORT)
-            .collect();
+            let mut candidates: Vec<(String, HashSet<String>)> = node_vec
+                .iter()
+                .map(|node| (node.clone(), get_read_name_list(node_info, node.clone())))
+                .filter(|(_, reads)| reads.len() >= HET_MIN_NODE_SUPPORT)
+                .collect();
 
-        if candidates.len() < 2 {
-            continue;
-        }
-        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+            if candidates.len() < 2 {
+                return None;
+            }
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.1.len()));
 
-        let max_k = hap_number.min(candidates.len());
-        let mut chosen: Option<Vec<String>> = None;
+            let max_k = hap_number.min(candidates.len());
+            let mut chosen: Option<Vec<String>> = None;
 
-        for k in (2..=max_k).rev() {
-            let mut best: Option<(f64, f64, usize, Vec<String>)> = None;
+            for k in (2..=max_k).rev() {
+                let mut best: Option<(f64, f64, usize, Vec<String>)> = None;
 
-            for combo in (0..candidates.len()).combinations(k) {
-                let reads: Vec<&HashSet<String>> =
-                    combo.iter().map(|&i| &candidates[i].1).collect();
-                let supports: Vec<usize> = reads.iter().map(|r| r.len()).collect();
+                for combo in (0..candidates.len()).combinations(k) {
+                    let reads: Vec<&HashSet<String>> =
+                        combo.iter().map(|&i| &candidates[i].1).collect();
+                    let supports: Vec<usize> = reads.iter().map(|r| r.len()).collect();
 
-                let balance = min_max_support_ratio(&supports);
+                    let balance = min_max_support_ratio(&supports);
 
-                let reads_owned: Vec<HashSet<String>> = reads.iter().map(|&r| r.clone()).collect();
-                let max_jac = max_pairwise_jaccard(&reads_owned);
+                    let reads_owned: Vec<HashSet<String>> =
+                        reads.iter().map(|&r| r.clone()).collect();
+                    let max_jac = max_pairwise_jaccard(&reads_owned);
 
-                let union_reads: HashSet<&String> = reads.iter().flat_map(|r| r.iter()).collect();
-                let disjointness = 1.0 - max_jac;
-                let total_unique = union_reads.len();
+                    let union_reads: HashSet<&String> =
+                        reads.iter().flat_map(|r| r.iter()).collect();
+                    let disjointness = 1.0 - max_jac;
+                    let total_unique = union_reads.len();
 
-                let candidate_score = (disjointness, balance, total_unique);
+                    let candidate_score = (disjointness, balance, total_unique);
 
-                let is_better = match &best {
-                    None => true,
-                    Some((d, b, t, _)) => {
-                        (candidate_score.0, candidate_score.1, candidate_score.2) > (*d, *b, *t)
+                    let is_better = match &best {
+                        None => true,
+                        Some((d, b, t, _)) => {
+                            (candidate_score.0, candidate_score.1, candidate_score.2) > (*d, *b, *t)
+                        }
+                    };
+                    if is_better {
+                        let nodes: Vec<String> =
+                            combo.iter().map(|&i| candidates[i].0.clone()).collect();
+                        best = Some((disjointness, balance, total_unique, nodes));
                     }
-                };
-                if is_better {
-                    let nodes: Vec<String> =
-                        combo.iter().map(|&i| candidates[i].0.clone()).collect();
-                    best = Some((disjointness, balance, total_unique, nodes));
+                }
+
+                if let Some((_, _, _, nodes)) = best {
+                    chosen = Some(nodes);
+                    break;
                 }
             }
 
-            if let Some((_, _, _, nodes)) = best {
-                chosen = Some(nodes);
-                break;
-            }
-        }
+            chosen.map(|nodes| ((*interval_name).clone(), nodes))
+        })
+        .collect();
 
-        if let Some(nodes) = chosen {
-            heterozygous_nodes
-                .entry((*interval_name).clone())
-                .or_default()
-                .extend(nodes.clone());
-        }
+    for (interval_name, nodes) in results {
+        heterozygous_nodes
+            .entry(interval_name)
+            .or_default()
+            .extend(nodes);
     }
     heterozygous_nodes
 }
@@ -452,99 +496,105 @@ pub fn cluster_partition_reads(
     }
 
     let restarts = CLUSTER_RESTARTS.min(informative.len());
-    let mut best: Option<(f64, usize, usize, Vec<usize>)> = None; // (objective, corrections, eff_k, assignment)
+    // Restarts are fully independent (each seeds its own centroids); run them in
+    // parallel and keep the lowest-objective result. Ties break on restart index
+    // to keep the choice deterministic (matches the old first-wins sequential loop).
+    let best: Option<(f64, usize, usize, usize, Vec<usize>)> = (0..restarts)
+        .into_par_iter()
+        .filter_map(|restart| {
+            let first = informative[restart];
+            let seeds = seed_clusters(&reads, k, first);
+            if seeds.len() < 2 {
+                return None;
+            }
+            let eff_k = seeds.len();
 
-    for restart in 0..restarts {
-        let first = informative[restart];
-        let seeds = seed_clusters(&reads, k, first);
-        if seeds.len() < 2 {
-            continue;
-        }
-        let eff_k = seeds.len();
+            let mut centroids: Vec<Vec<i8>> = seeds
+                .iter()
+                .map(|&s| {
+                    let mut dense = vec![0i8; n_nodes];
+                    for &(row, sign) in reads[s].iter() {
+                        dense[row] = sign;
+                    }
+                    dense
+                })
+                .collect();
 
-        let mut centroids: Vec<Vec<i8>> = seeds
-            .iter()
-            .map(|&s| {
-                let mut dense = vec![0i8; n_nodes];
-                for &(row, sign) in reads[s].iter() {
-                    dense[row] = sign;
+            let mut assignment = vec![0usize; n_reads];
+            let mut prev_assignment: Vec<usize> = Vec::new();
+
+            for _iter in 0..CLUSTER_MAX_ITER {
+                let mut sizes = vec![0usize; eff_k];
+
+                // Assign informative reads to the closest consensus over the whole interval.
+                for &c in informative.iter() {
+                    let mut best_cl = 0usize;
+                    let mut best_frac = f64::MAX;
+                    let mut best_overlap = 0usize;
+                    let mut found = false;
+                    for (cl, centroid) in centroids.iter().enumerate() {
+                        let (dis, ov) = read_centroid_disagreement(&reads[c], centroid);
+                        if ov < CLUSTER_MIN_OVERLAP {
+                            continue;
+                        }
+                        let frac = dis as f64 / ov as f64;
+                        let better = !found
+                            || frac < best_frac - 1e-9
+                            || ((frac - best_frac).abs() <= 1e-9 && ov > best_overlap);
+                        if better {
+                            found = true;
+                            best_frac = frac;
+                            best_overlap = ov;
+                            best_cl = cl;
+                        }
+                    }
+                    if !found {
+                        // No overlap with any centroid this round: keep clusters balanced.
+                        best_cl = (0..eff_k).min_by_key(|&cl| sizes[cl]).unwrap();
+                    }
+                    assignment[c] = best_cl;
+                    sizes[best_cl] += 1;
                 }
-                dense
-            })
-            .collect();
+                // Reads with no informative site carry no phasing signal → balance filler.
+                for c in 0..n_reads {
+                    if reads[c].is_empty() {
+                        let cl = (0..eff_k).min_by_key(|&x| sizes[x]).unwrap();
+                        assignment[c] = cl;
+                        sizes[cl] += 1;
+                    }
+                }
 
-        let mut assignment = vec![0usize; n_reads];
-        let mut prev_assignment: Vec<usize> = Vec::new();
+                if assignment == prev_assignment {
+                    break;
+                }
+                prev_assignment = assignment.clone();
 
-        for _iter in 0..CLUSTER_MAX_ITER {
-            let mut sizes = vec![0usize; eff_k];
-
-            // Assign informative reads to the closest consensus over the whole interval.
-            for &c in informative.iter() {
-                let mut best_cl = 0usize;
-                let mut best_frac = f64::MAX;
-                let mut best_overlap = 0usize;
-                let mut found = false;
+                let mut members: Vec<Vec<usize>> = vec![Vec::new(); eff_k];
+                for (idx, &cl) in assignment.iter().enumerate() {
+                    members[cl].push(idx);
+                }
                 for cl in 0..eff_k {
-                    let (dis, ov) = read_centroid_disagreement(&reads[c], &centroids[cl]);
-                    if ov < CLUSTER_MIN_OVERLAP {
-                        continue;
-                    }
-                    let frac = dis as f64 / ov as f64;
-                    let better = !found
-                        || frac < best_frac - 1e-9
-                        || ((frac - best_frac).abs() <= 1e-9 && ov > best_overlap);
-                    if better {
-                        found = true;
-                        best_frac = frac;
-                        best_overlap = ov;
-                        best_cl = cl;
-                    }
-                }
-                if !found {
-                    // No overlap with any centroid this round: keep clusters balanced.
-                    best_cl = (0..eff_k).min_by_key(|&cl| sizes[cl]).unwrap();
-                }
-                assignment[c] = best_cl;
-                sizes[best_cl] += 1;
-            }
-            // Reads with no informative site carry no phasing signal → balance filler.
-            for c in 0..n_reads {
-                if reads[c].is_empty() {
-                    let cl = (0..eff_k).min_by_key(|&x| sizes[x]).unwrap();
-                    assignment[c] = cl;
-                    sizes[cl] += 1;
+                    centroids[cl] = compute_centroid(&reads, &members[cl], n_nodes);
                 }
             }
 
-            if assignment == prev_assignment {
-                break;
+            let corrections = cluster_corrections(&reads, &assignment, eff_k, n_nodes);
+            let mut sizes = vec![0usize; eff_k];
+            for &cl in assignment.iter() {
+                sizes[cl] += 1;
             }
-            prev_assignment = assignment.clone();
+            let imbalance = (sizes.iter().max().unwrap() - sizes.iter().min().unwrap()) as f64;
+            let objective = corrections as f64 + balance_weight * imbalance;
 
-            let mut members: Vec<Vec<usize>> = vec![Vec::new(); eff_k];
-            for (idx, &cl) in assignment.iter().enumerate() {
-                members[cl].push(idx);
-            }
-            for cl in 0..eff_k {
-                centroids[cl] = compute_centroid(&reads, &members[cl], n_nodes);
-            }
-        }
+            Some((objective, restart, corrections, eff_k, assignment))
+        })
+        .min_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
 
-        let corrections = cluster_corrections(&reads, &assignment, eff_k, n_nodes);
-        let mut sizes = vec![0usize; eff_k];
-        for &cl in assignment.iter() {
-            sizes[cl] += 1;
-        }
-        let imbalance = (sizes.iter().max().unwrap() - sizes.iter().min().unwrap()) as f64;
-        let objective = corrections as f64 + balance_weight * imbalance;
-
-        if best.as_ref().map_or(true, |(bo, _, _, _)| objective < *bo) {
-            best = Some((objective, corrections, eff_k, assignment.clone()));
-        }
-    }
-
-    let (_, corrections, _eff_k, assignment) = match best {
+    let (_, _restart, corrections, _eff_k, assignment) = match best {
         Some(b) => b,
         None => return trivial(),
     };
@@ -554,7 +604,7 @@ pub fn cluster_partition_reads(
         clusters[cl.min(k - 1)].push(idx);
     }
     // Largest cluster first for deterministic, stable haplotype indexing.
-    clusters.sort_by(|a, b| b.len().cmp(&a.len()));
+    clusters.sort_by_key(|c| std::cmp::Reverse(c.len()));
     (clusters, corrections)
 }
 
@@ -612,47 +662,57 @@ fn construct_het_interval_matrix(
 
     // Sort intervals by start position for a deterministic row order.
     let mut het_nodes: Vec<String> = Vec::new();
-    for (interval, nodes) in heterozygous_nodes.iter() {
+    for nodes in heterozygous_nodes.values() {
         het_nodes.extend(nodes.iter().cloned());
     }
     info!("het_nodes: {:?}", het_nodes.len());
-    het_nodes.sort_by(|a, b| a.cmp(b));
+    het_nodes.sort();
 
     let n_reads = read_list.len();
     let n_rows = het_nodes.len();
-    let mut matrix = Array2::<f64>::zeros((n_rows, n_reads));
 
-    for (row, node) in het_nodes.iter().enumerate() {
-        // let vote = if allele_idx == 0 { 1.0_f64 } else { -1.0_f64 };
-        // get all read in the interval
-        let interval = node.split(".").collect::<Vec<_>>()[1];
-        let interval_nodes = heterozygous_nodes
-            .get(interval)
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut total_reads = HashSet::new();
-        for node in interval_nodes.iter() {
-            let read_names = get_read_name_list(node_info, node.clone());
-            total_reads.extend(read_names);
-        }
-
-        let current_read_list = get_read_name_list(node_info, node.clone());
-        for read in read_list.iter() {
-            let vote = if total_reads.contains(read) {
-                if current_read_list.contains(read) {
-                    1.0
-                } else {
-                    -1.0
-                }
-            } else {
-                0.0
-            };
-
-            if let Some(&col) = read_index.get(read.as_str()) {
-                matrix[[row, col]] = vote;
+    // Cache each interval's union of reads once (previously recomputed for every
+    // het node in the interval).
+    let interval_total_reads: HashMap<String, HashSet<String>> = heterozygous_nodes
+        .iter()
+        .map(|(interval, nodes)| {
+            let mut total = HashSet::new();
+            for node in nodes {
+                total.extend(get_read_name_list(node_info, node.clone()));
             }
+            (interval.clone(), total)
+        })
+        .collect();
+
+    // Each row is independent; compute the sparse non-zero votes in parallel.
+    // A read votes +1 if it supports this node, -1 if it covers the interval but
+    // supports a different node, and 0 (omitted) otherwise.
+    let rows: Vec<Vec<(usize, f64)>> = het_nodes
+        .par_iter()
+        .map(|node| {
+            let interval = node.split('.').collect::<Vec<_>>()[1];
+            let current_read_list = get_read_name_list(node_info, node.clone());
+            let mut entries = Vec::new();
+            if let Some(total_reads) = interval_total_reads.get(interval) {
+                for read in total_reads.iter() {
+                    if let Some(&col) = read_index.get(read.as_str()) {
+                        let vote = if current_read_list.contains(read) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        entries.push((col, vote));
+                    }
+                }
+            }
+            entries
+        })
+        .collect();
+
+    let mut matrix = Array2::<f64>::zeros((n_rows, n_reads));
+    for (row, entries) in rows.into_iter().enumerate() {
+        for (col, vote) in entries {
+            matrix[[row, col]] = vote;
         }
     }
 
@@ -681,14 +741,19 @@ pub fn assign_haplotype_reads(
 
     let (clusters, corrections) =
         cluster_partition_reads(&het_matrix, hap_number, CLUSTER_BALANCE_WEIGHT);
-    write_matrix_to_csv(
-        &het_matrix,
-        &clusters,
-        &het_nodes,
-        &read_list,
-        "het_matrix.csv",
-    )
-    .unwrap();
+    // The het matrix CSV is a debugging artifact; only write it when debug
+    // logging is enabled (e.g. `--verbose` / RUST_LOG=debug) to avoid the
+    // O(rows*reads) serialization on every locus in a whole-genome run.
+    if log::log_enabled!(log::Level::Debug) {
+        write_matrix_to_csv(
+            &het_matrix,
+            &clusters,
+            &het_nodes,
+            &read_list,
+            "het_matrix.csv",
+        )
+        .unwrap();
+    }
 
     info!(
         "Cluster partition: cluster sizes = {:?}, corrections = {}",
@@ -730,7 +795,7 @@ pub fn find_most_supported_path(
     interval_list.sort(); // ascending order a < b
                           // should also consider the edge connectivity
     let haplotype = 0;
-    for (interval_name, node_vec) in all_nodes.iter() {
+    for node_vec in all_nodes.values() {
         if node_vec.len() < 2 {
             let node_id = node_vec.iter().next().unwrap().clone();
             node_haplotype
@@ -743,7 +808,7 @@ pub fn find_most_supported_path(
                 let read_name_list = get_read_name_list(node_info, node.clone());
                 node_support.push((node.clone(), read_name_list.len()));
             }
-            node_support.sort_by(|a, b| b.1.cmp(&a.1)); // descending order a > b
+            node_support.sort_by_key(|n| std::cmp::Reverse(n.1)); // descending order a > b
             let node_id = node_support[0].0.clone();
             node_haplotype
                 .entry(node_id)
@@ -774,31 +839,17 @@ pub fn get_read_name_list(
     node_info: &HashMap<String, NodeInfo>,
     node_id: String,
 ) -> HashSet<String> {
-    let read_names = node_info.get(&node_id).unwrap().read_names.clone();
-    let read_names_list = read_names
-        .split(",")
-        .collect::<Vec<_>>()
-        .iter()
-        .map(|x| x.to_string())
-        .collect::<HashSet<_>>();
-    let read_names_list_clone = read_names_list
-        .iter()
-        .map(|x| {
-            x.split("|").collect::<Vec<_>>()[0]
-                .to_string()
-                .replace("\"", "")
-                .clone()
-        })
-        .collect::<HashSet<_>>();
-    read_names_list_clone
+    // Read names are parsed once at load time; return the cached set.
+    node_info.get(&node_id).unwrap().read_names_set.clone()
 }
 
+#[cfg(test)]
 pub fn enumerate_all_paths_with_haplotype(
     _node_info: &HashMap<String, NodeInfo>,
     edge_info: &HashMap<String, Vec<String>>,
     node_haplotype: &HashMap<String, HashSet<usize>>,
     haplotype_number: usize,
-) -> std::result::Result<Vec<(Vec<String>, HashSet<usize>)>, Box<dyn Error>> {
+) -> std::result::Result<Vec<ConstrainedPath>, Box<dyn Error>> {
     let source_nodes = find_source_node(edge_info);
     let mut all_paths = Vec::new();
     let mut haplotype_index = HashSet::new();
@@ -830,11 +881,12 @@ pub fn enumerate_all_paths_with_haplotype(
     Ok(all_paths)
 }
 
+#[cfg(test)]
 fn dfs_traverse_with_haplotype_constrains(
     current_node: &String,
     edge_info: &HashMap<String, Vec<String>>,
     current_path: &mut Vec<String>,
-    all_paths: &mut Vec<(Vec<String>, HashSet<usize>)>,
+    all_paths: &mut Vec<ConstrainedPath>,
     haplotype_index: &mut HashSet<usize>,
     node_haplotype: &HashMap<String, HashSet<usize>>,
 ) {
@@ -873,12 +925,13 @@ fn dfs_traverse_with_haplotype_constrains(
     }
 }
 
+#[cfg(test)]
 pub fn construct_sequences_from_haplotype_path(
     node_info: &HashMap<String, NodeInfo>,
-    all_paths: &Vec<(Vec<String>, HashSet<usize>)>,
-) -> HashMap<usize, Vec<(Vec<String>, String, HashSet<String>)>> {
+    all_paths: &[ConstrainedPath],
+) -> HashMap<usize, Vec<PathSequence>> {
     let mut all_sequences = HashMap::new();
-    for (path_index, (path, haplotype_index)) in all_paths.iter().enumerate() {
+    for (path, haplotype_index) in all_paths.iter() {
         let mut sequence = String::new();
         let mut read_names = HashSet::new();
 
@@ -911,12 +964,12 @@ pub fn construct_sequences_from_haplotype_path(
 }
 
 pub fn write_graph_path_fasta(
-    all_sequences: &HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
+    all_sequences: &HaplotypePaths,
     output_filename: &PathBuf,
 ) -> std::result::Result<(), Box<dyn Error>> {
     let mut file = File::create(output_filename)?;
     let chars_per_line = 60;
-    for (index, (path, sequence, supported_reads, supports, span)) in all_sequences.iter() {
+    for (index, (path, sequence, supported_reads, _supports, _span)) in all_sequences.iter() {
         let chromosome = path[0].split(".").collect::<Vec<_>>()[1]
             .split(":")
             .collect::<Vec<_>>()[0];
@@ -947,7 +1000,8 @@ pub fn write_graph_path_fasta(
     Ok(())
 }
 
-pub fn get_supports(node_info: &HashMap<String, NodeInfo>, path: &Vec<String>) -> usize {
+#[cfg(test)]
+pub fn get_supports(node_info: &HashMap<String, NodeInfo>, path: &[String]) -> usize {
     let mut supports = 0_usize;
     for node in path.iter() {
         let read_set = get_read_name_list(node_info, node.clone());
@@ -959,24 +1013,32 @@ pub fn get_supports(node_info: &HashMap<String, NodeInfo>, path: &Vec<String>) -
 #[derive(Clone)]
 struct PathState {
     path: Vec<String>,
-    sequence: String,
-    read_names: HashSet<String>,
     supports: usize,
-    span: usize,
+    // Running sum of per-node read-name counts (the value the former
+    // `get_supports(path)` produced for a multi-node path).
+    read_len_sum: usize,
+    // Reference bounds carried incrementally so span never re-parses the path.
+    left: usize,
+    right: usize,
+}
+
+impl PathState {
+    fn span(&self) -> usize {
+        self.right.saturating_sub(self.left)
+    }
 }
 
 fn path_state_from_node(node_info: &HashMap<String, NodeInfo>, node: &str) -> Option<PathState> {
     let info = node_info.get(node)?;
-    let read_names = get_read_name_list(node_info, node.to_string());
     let (start, end) =
         eval::find_alignment_intervals([node.to_string()].iter().map(|x| x.as_str()).collect())
             .ok()?;
     Some(PathState {
         path: vec![node.to_string()],
-        sequence: info.seq.clone(),
-        read_names,
         supports: info.support_reads,
-        span: end.saturating_sub(start),
+        read_len_sum: info.read_names_set.len(),
+        left: start,
+        right: end,
     })
 }
 
@@ -986,24 +1048,25 @@ fn extend_path_state(
     node: &str,
 ) -> Option<PathState> {
     let info = node_info.get(node)?;
+    let (n_start, n_end) =
+        eval::find_alignment_intervals([node.to_string()].iter().map(|x| x.as_str()).collect())
+            .ok()?;
     let mut path = prev.path.clone();
     path.push(node.to_string());
-    let mut read_names = prev.read_names.clone();
-    read_names.extend(get_read_name_list(node_info, node.to_string()));
-    let sequence = format!("{}{}", prev.sequence, info.seq);
-    let (start, end) =
-        eval::find_alignment_intervals(path.iter().map(|x| x.as_str()).collect()).ok()?;
+    // Support/span accumulate in O(1); the read-set union and sequence are
+    // rebuilt once for the single winning path instead of on every extension.
+    let read_len_sum = prev.read_len_sum + info.read_names_set.len();
     Some(PathState {
-        path: path.clone(),
-        sequence,
-        read_names,
-        supports: get_supports(node_info, &path),
-        span: end.saturating_sub(start),
+        path,
+        supports: read_len_sum,
+        read_len_sum,
+        left: prev.left.min(n_start),
+        right: prev.right.max(n_end),
     })
 }
 
 fn path_state_better(a: &PathState, b: &PathState) -> bool {
-    a.span > b.span || (a.span == b.span && a.supports > b.supports)
+    a.span() > b.span() || (a.span() == b.span() && a.supports > b.supports)
 }
 
 /// Layer-wise DP over the window graph: one best path per haplotype (max span, then supports).
@@ -1012,7 +1075,7 @@ pub fn find_best_haplotype_paths_dp(
     edge_info: &HashMap<String, Vec<String>>,
     node_haplotype: &HashMap<String, HashSet<usize>>,
     haplotype_number: usize,
-) -> HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)> {
+) -> HaplotypePaths {
     let mut pred_map: HashMap<String, Vec<String>> = HashMap::new();
     for (src, dsts) in edge_info.iter() {
         for dst in dsts {
@@ -1035,8 +1098,7 @@ pub fn find_best_haplotype_paths_dp(
         }
     }
 
-    let mut best_by_hap: HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)> =
-        HashMap::new();
+    let mut best_by_hap: HaplotypePaths = HashMap::new();
 
     for hap in 0..haplotype_number {
         let mut dp: HashMap<String, PathState> = HashMap::new();
@@ -1067,7 +1129,7 @@ pub fn find_best_haplotype_paths_dp(
                         if let Some(extended) = extend_path_state(node_info, prev, node) {
                             if best
                                 .as_ref()
-                                .map_or(true, |b| path_state_better(&extended, b))
+                                .is_none_or(|b| path_state_better(&extended, b))
                             {
                                 best = Some(extended);
                             }
@@ -1104,22 +1166,27 @@ pub fn find_best_haplotype_paths_dp(
             }
             if hap_best
                 .as_ref()
-                .map_or(true, |b| path_state_better(state, b))
+                .is_none_or(|b| path_state_better(state, b))
             {
                 hap_best = Some(state.clone());
             }
         }
 
         if let Some(state) = hap_best {
+            let span = state.span();
+            // Materialize the sequence (ordered concat of node seqs) and read-name
+            // union only for the chosen path — identical to the incremental build.
+            let mut sequence = String::new();
+            let mut read_names: HashSet<String> = HashSet::new();
+            for node in state.path.iter() {
+                if let Some(info) = node_info.get(node) {
+                    sequence.push_str(&info.seq);
+                    read_names.extend(info.read_names_set.iter().cloned());
+                }
+            }
             best_by_hap.insert(
                 hap,
-                (
-                    state.path,
-                    state.sequence,
-                    state.read_names,
-                    state.supports,
-                    state.span,
-                ),
+                (state.path, sequence, read_names, state.supports, span),
             );
         }
     }
@@ -1127,14 +1194,15 @@ pub fn find_best_haplotype_paths_dp(
     best_by_hap
 }
 
+#[cfg(test)]
 pub fn find_full_range_haplotypes(
     node_info: &HashMap<String, NodeInfo>,
-    all_sequences: &HashMap<usize, Vec<(Vec<String>, String, HashSet<String>)>>,
-) -> HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)> {
+    all_sequences: &HashMap<usize, Vec<PathSequence>>,
+) -> HaplotypePaths {
     let mut best_paths = HashMap::new();
     for (hap_index, path_list) in all_sequences.iter() {
         let mut full_sequences = Vec::new();
-        for (index, (path, sequence, supported_reads)) in path_list.iter().enumerate() {
+        for (path, sequence, supported_reads) in path_list.iter() {
             let (start, end) =
                 eval::find_alignment_intervals(path.iter().map(|x| x.as_str()).collect::<Vec<_>>())
                     .unwrap();
@@ -1161,9 +1229,7 @@ pub fn find_full_range_haplotypes(
     best_paths
 }
 
-pub fn find_parallele_nodes_from_nodelist(
-    nodelist: &Vec<String>,
-) -> HashMap<String, HashSet<String>> {
+pub fn find_parallele_nodes_from_nodelist(nodelist: &[String]) -> HashMap<String, HashSet<String>> {
     let mut interval_node = HashMap::new();
     for node in nodelist {
         let interval = node.split(".").collect::<Vec<_>>()[1];
@@ -1290,7 +1356,7 @@ pub fn find_node_haplotype(
 ) {
     if hap_number == 1 {
         let node_haplotype = find_most_supported_path(node_info);
-        return (HashMap::new(), node_haplotype);
+        (HashMap::new(), node_haplotype)
     } else if hap_number == 2 {
         let heterozygous_nodes = identify_heterozygous_nodes(node_info, hap_number);
         info!("heterozygous_nodes: {:?}", heterozygous_nodes.len());
@@ -1305,7 +1371,7 @@ pub fn find_node_haplotype(
         info!("total reads: {:?}", total_reads.len());
         if haplotype_reads.is_empty() {
             let node_haplotype = find_most_supported_path(node_info);
-            return (haplotype_reads, node_haplotype);
+            (haplotype_reads, node_haplotype)
         } else {
             let mut haplotype_nodes = HashMap::new();
             let read_to_nodes = assign_node_to_reads(node_info);
@@ -1324,7 +1390,7 @@ pub fn find_node_haplotype(
 
             let node_haplotype = assign_haplotype_to_nodes(&filtered_haplotype_nodes);
 
-            return (haplotype_reads, node_haplotype);
+            (haplotype_reads, node_haplotype)
         }
     } else {
         warn!("Unsupported hap_number: {}", hap_number);
@@ -1397,7 +1463,7 @@ pub fn mapping_to_reference_coordinates(cigar: &str, ref_start: usize) -> HashMa
 
 fn write_methyl_bed(
     methyl_info: &HashMap<(usize, usize), (f32, usize)>,
-    output_prefix: &PathBuf,
+    output_prefix: &Path,
     haplotype_index: usize,
     chromosome: &str,
 ) -> std::io::Result<()> {
@@ -1459,10 +1525,10 @@ fn write_methyl_bed(
 
 pub fn call_methylation(
     node_info: &HashMap<String, NodeInfo>,
-    all_paths: HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
-    output_prefix: &PathBuf,
+    all_paths: HaplotypePaths,
+    output_prefix: &Path,
 ) {
-    for (hap_index, (path, sequence, supported_reads, supports, span)) in all_paths.iter() {
+    for (hap_index, (path, _, _, _, _)) in all_paths.iter() {
         let mut methyl_info_dict = HashMap::new();
         let mut spos = 0;
         let chromosome = path[0].split(".").collect::<Vec<_>>()[1]
@@ -1496,12 +1562,8 @@ pub fn call_methylation(
 pub fn start(
     graph_filename: &PathBuf,
     haplotype_number: usize,
-    output_prefix: &PathBuf,
-) -> AnyhowResult<(
-    HashMap<usize, (Vec<String>, String, HashSet<String>, usize, usize)>,
-    HashMap<String, NodeInfo>,
-    HashMap<String, Vec<String>>,
-)> {
+    output_prefix: &Path,
+) -> AnyhowResult<Assembly> {
     let (node_info, edge_info) = load_graph(graph_filename).unwrap();
 
     let (_haplotype_reads, node_haplotype) = find_node_haplotype(&node_info, haplotype_number);
@@ -1526,17 +1588,18 @@ pub fn start(
 mod path_dp_tests {
     use super::{
         construct_sequences_from_haplotype_path, enumerate_all_paths_with_haplotype,
-        find_best_haplotype_paths_dp, find_full_range_haplotypes, NodeInfo,
+        find_best_haplotype_paths_dp, find_full_range_haplotypes, parse_read_names, NodeInfo,
     };
     use std::collections::{HashMap, HashSet};
 
-    fn test_node(id: &str, seq: &str, reads: &str, support: usize) -> NodeInfo {
+    fn test_node(_id: &str, seq: &str, reads: &str, support: usize) -> NodeInfo {
         NodeInfo {
             seq: seq.to_string(),
             cigar: format!("{}M", seq.len()),
             support_reads: support,
             allele_frequency: "0.5".to_string(),
             read_names: reads.to_string(),
+            read_names_set: parse_read_names(reads),
             methyl_info: HashMap::new(),
         }
     }

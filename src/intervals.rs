@@ -1,4 +1,5 @@
 use crate::extract;
+use crate::graph::WindowHapResult;
 use crate::methyl;
 use crate::util;
 use anyhow::{Context, Result as AnyhowResult};
@@ -10,6 +11,20 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
+
+/// Per-read methylation: read name -> (position -> methylation probability).
+pub type ReadMethyl = HashMap<String, HashMap<usize, f32>>;
+/// Haplotype sequence -> `(cigar, per-read methylation of supporting reads, allele frequency)`.
+pub type HaplotypeMap = HashMap<String, (String, ReadMethyl, f64)>;
+/// Pileup extraction for one window:
+/// `(reads, read coordinates, read sequences, read methylation, read strands)`.
+pub type PileupReads = (
+    Vec<fastq::Record>,
+    HashMap<String, (u64, u64)>,
+    HashMap<String, Vec<u8>>,
+    ReadMethyl,
+    HashMap<String, String>,
+);
 
 pub fn generate_read_name(
     read_name: &String,
@@ -28,13 +43,7 @@ pub fn extract_haplotypes_coordinates_from_bam_pileup(
     start: u64,
     end: u64,
     primary_only: bool,
-) -> AnyhowResult<(
-    Vec<fastq::Record>,
-    HashMap<String, (u64, u64)>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, HashMap<usize, f32>>,
-    HashMap<String, String>,
-)> {
+) -> AnyhowResult<PileupReads> {
     let rg_sm_map = util::get_rg_to_sm_mapping(bam);
     let mut bmap: HashMap<String, (String, Vec<u8>)> = HashMap::new();
     let mut read_coordinates: HashMap<String, (u64, u64)> = HashMap::new(); // Track read coordinates
@@ -226,42 +235,39 @@ pub fn extract_haplotypes_coordinates_from_bam_pileup(
 }
 
 pub fn process_fasta_file(
-    reference: &Vec<fastq::Record>,
+    reference: &[fastq::Record],
     chromosome: &str,
     start: usize,
     end: usize,
     sampleid: &String,
 ) -> Vec<fastq::Record> {
     let mut reference_seqs = Vec::new();
-    for record in reference.iter() {
-        let seq_id = record.id().to_string();
-        let sequence = String::from_utf8_lossy(record.seq()).to_string();
-        // Check if this sequence matches the target chromosome
-        if seq_id == chromosome {
-            debug!(
-                "Extracting region {}:{}-{} from chromosome {}",
-                chromosome, start, end, seq_id
+    // Find the matching chromosome once and slice only the requested window
+    // (avoids converting the whole multi-Mb chromosome to a String per call).
+    if let Some(record) = reference.iter().find(|r| r.id() == chromosome) {
+        let sequence = record.seq();
+        debug!(
+            "Extracting region {}:{}-{} from chromosome {}",
+            chromosome, start, end, chromosome
+        );
+        if start < sequence.len() && end <= sequence.len() {
+            let region_seq = &sequence[start..end];
+            let record_id = format!("{}:{}-{}|reference|{}", chromosome, start, end, sampleid);
+
+            let fastq_record = fastq::Record::with_attrs(
+                &record_id,
+                None,
+                region_seq,
+                vec![30; region_seq.len()].as_slice(), // Default quality score
             );
-            // Extract the specified region
-            if start < sequence.len() && end <= sequence.len() {
-                let region_seq = sequence[start..end].to_string();
-                let record_id = format!("{}:{}-{}|reference|{}", chromosome, start, end, sampleid);
 
-                let fastq_record = fastq::Record::with_attrs(
-                    &record_id,
-                    None,
-                    region_seq.as_bytes(),
-                    vec![30; region_seq.len()].as_slice(), // Default quality score
-                );
-
-                reference_seqs.push(fastq_record);
-                debug!("Extracted reference sequence: {} bp", region_seq.len());
-            } else {
-                warn!(
-                    "Region coordinates out of bounds for sequence length {}",
-                    sequence.len()
-                );
-            }
+            reference_seqs.push(fastq_record);
+            debug!("Extracted reference sequence: {} bp", region_seq.len());
+        } else {
+            warn!(
+                "Region coordinates out of bounds for sequence length {}",
+                sequence.len()
+            );
         }
     }
 
@@ -276,17 +282,13 @@ pub fn process_fasta_file(
     reference_seqs
 }
 
-pub fn write_fasta_output(
-    final_hap: HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>,
-    output_path: &PathBuf,
-) -> AnyhowResult<()> {
+pub fn write_fasta_output(final_hap: HaplotypeMap, output_path: &PathBuf) -> AnyhowResult<()> {
     let mut file = File::create(output_path)
         .with_context(|| format!("Failed to create output file: {}", output_path.display()))?;
 
-    let mut index: i32 = 1;
     let chars_per_line = 60;
 
-    for (sequence, (cigar, read_names, allele_frequency)) in final_hap {
+    for (index, (sequence, (cigar, read_names, allele_frequency))) in (1_i32..).zip(final_hap) {
         // Use the first read name as the sequence ID, or create a hash-based ID
         let sequence_id = if !read_names.is_empty() {
             serde_json::to_string(&read_names).expect("Failed to serialize to JSON")
@@ -315,8 +317,6 @@ pub fn write_fasta_output(
         if seq_len % chars_per_line != 0 {
             writeln!(file, "{}", &sequence[full_lines * chars_per_line..])?;
         }
-
-        index += 1;
     }
 
     Ok(())
@@ -328,7 +328,7 @@ pub fn collapse_haplotypes(
     reference: &fastq::Record,
     min_reads: usize,
     frequency_min: f64,
-) -> AnyhowResult<HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>> {
+) -> AnyhowResult<HaplotypeMap> {
     // Read the reads records (name and sequence) into a vector.
     let mut read_dictionary: HashMap<String, HashMap<String, HashMap<usize, f32>>> = HashMap::new();
     for (read_name, read_seq) in read_seq_dict.iter() {
@@ -349,8 +349,7 @@ pub fn collapse_haplotypes(
     }
 
     let reference_seq = String::from_utf8_lossy(reference.seq()).to_string();
-    let mut final_hap: HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)> =
-        HashMap::new();
+    let mut final_hap: HaplotypeMap = HashMap::new();
 
     for (hap, vec) in read_dictionary.iter() {
         let allele_frequency = vec.len() as f64 / read_seq_dict.len() as f64;
@@ -370,10 +369,13 @@ pub fn collapse_haplotypes(
     Ok(final_hap)
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn start_with_prefetch(
     prefetch: &extract::LocusPrefetch,
     window_index: usize,
-    reference_fa: &Vec<fastq::Record>,
+    reference_fa: &[fastq::Record],
     chromosome: &str,
     start: usize,
     end: usize,
@@ -381,12 +383,7 @@ pub fn start_with_prefetch(
     min_reads: usize,
     frequency_min: f64,
     write_output: bool,
-) -> AnyhowResult<(
-    HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>,
-    HashMap<String, (u64, u64)>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, String>,
-)> {
+) -> AnyhowResult<WindowHapResult> {
     let (
         read_coordinates,
         read_quality_dict,
@@ -448,9 +445,12 @@ pub fn start_with_prefetch(
     ))
 }
 
+// Wide signature kept as-is: bundling these parameters into a struct is an API change
+// outside the scope of a lint cleanup.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     bam: &mut IndexedReader,
-    reference_fa: &Vec<fastq::Record>,
+    reference_fa: &[fastq::Record],
     chromosome: &str,
     start: usize,
     end: usize,
@@ -460,12 +460,7 @@ pub fn start(
     primary_only: bool,
     pileup: bool,
     write_output: bool,
-) -> AnyhowResult<(
-    HashMap<String, (String, HashMap<String, HashMap<usize, f32>>, f64)>,
-    HashMap<String, (u64, u64)>,
-    HashMap<String, Vec<u8>>,
-    HashMap<String, String>,
-)> {
+) -> AnyhowResult<WindowHapResult> {
     // if pileup is true, use extract_haplotypes_coordinates_from_bam_pileup
     // if pileup is false, use  extract::extract_haplotypes_coordinates_from_bam
     let (
