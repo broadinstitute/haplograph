@@ -7,7 +7,7 @@ RUN apt-get install -y --no-install-recommends git ssh build-essential make cmak
 RUN git config --global http.sslverify false
 RUN git clone https://github.com/broadinstitute/haplograph.git \
     && cd haplograph \
-    && git checkout hs_haplopan \
+    && git checkout hs_haplopan_dosage_fix \
     && cargo build --release
 
 # SAMTOOLS
@@ -34,3 +34,9 @@ RUN wget https://github.com/samtools/bcftools/releases/download/${bcftools_versi
     && make install \
     && cd ${work_dir} \
     && bcftools --help
+
+# Python plotting stack for scripts/hap_structure_plot.py (wdl/haplograph_extract_annotate.wdl)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-numpy python3-pandas python3-matplotlib \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -c "import numpy, pandas, matplotlib"
